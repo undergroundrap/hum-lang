@@ -568,19 +568,30 @@ pub(crate) fn resolve_type_env_projections(
     )
 }
 
-pub(crate) fn resolve_callable_summaries(
-    program: &Program,
-) -> (
-    Vec<ResolveDefinitionSummary>,
-    Vec<ResolveScopeSummary>,
-    Vec<ResolveReferenceSummary>,
-) {
+pub(crate) struct CallableResolverSummaries<'program> {
+    pub(crate) definitions: Vec<ResolveDefinitionSummary>,
+    pub(crate) scopes: Vec<ResolveScopeSummary>,
+    pub(crate) references: Vec<ResolveReferenceSummary>,
+    program: &'program Program,
+    item_node_by_definition_id: BTreeMap<String, String>,
+}
+
+impl CallableResolverSummaries<'_> {
+    pub(crate) fn task_definition_id(&self, task: &Task) -> String {
+        let task_node = semantic_task_identity(self.program, task);
+        definition_id_for_task_node(&task_node, &self.item_node_by_definition_id)
+    }
+}
+
+pub(crate) fn resolve_callable_summaries(program: &Program) -> CallableResolverSummaries<'_> {
     let report = build_report(program, &[]);
-    (
-        definition_summaries(&report),
-        scope_summaries(&report),
-        reference_summaries(&report),
-    )
+    CallableResolverSummaries {
+        definitions: definition_summaries(&report),
+        scopes: scope_summaries(&report),
+        references: reference_summaries(&report),
+        program,
+        item_node_by_definition_id: report.item_node_by_definition_id,
+    }
 }
 
 pub(crate) fn resolve_call_occurrence_summaries(
@@ -782,11 +793,17 @@ pub(crate) fn semantic_task_definition_identity(program: &Program, target: &Task
 pub(crate) fn resolver_task_definition_id(program: &Program, target: &Task) -> String {
     let task_node = semantic_task_identity(program, target);
     let report = build_report(program, &[]);
-    report
-        .item_node_by_definition_id
+    definition_id_for_task_node(&task_node, &report.item_node_by_definition_id)
+}
+
+fn definition_id_for_task_node(
+    task_node: &str,
+    item_node_by_definition_id: &BTreeMap<String, String>,
+) -> String {
+    item_node_by_definition_id
         .iter()
         .find_map(|(definition_id, semantic_node)| {
-            (semantic_node == &task_node).then(|| definition_id.clone())
+            (semantic_node == task_node).then(|| definition_id.clone())
         })
         .unwrap_or_else(|| panic!("task semantic node lacks a resolver definition"))
 }

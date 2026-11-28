@@ -174,8 +174,7 @@ pub(crate) struct CallableAnalysis {
     pub(crate) applications: Vec<CallableApplicationFact>,
     pub(crate) diagnostics: Vec<CallableDiagnosticFact>,
     definition_names: BTreeMap<String, String>,
-    task_definition_bindings: Vec<(usize, String, String)>,
-    parameter_definition_bindings: Vec<(usize, String)>,
+    live_bindings: LiveBindings,
     task_scope_semantic_bindings: BTreeMap<String, String>,
     definition_semantic_identities: BTreeMap<String, String>,
     application_authorities: BTreeMap<String, CallableApplicationAuthority>,
@@ -204,6 +203,37 @@ struct TaskEntry<'a> {
     callable_scope_semantic_identity: String,
     parameter_definition_ids: Vec<String>,
     parameter_definition_semantic_identities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LiveBindings {
+    task_definitions: Vec<(usize, String, String)>,
+    parameter_definitions: Vec<(usize, String)>,
+}
+
+impl LiveBindings {
+    fn from_task_entries(tasks: &[TaskEntry<'_>]) -> Self {
+        let mut bindings = Self::default();
+        for entry in tasks {
+            bindings.task_definitions.push((
+                std::ptr::from_ref(entry.task) as usize,
+                entry.definition_id.clone(),
+                entry.definition_semantic_identity.clone(),
+            ));
+            for (param, definition_id) in entry
+                .task
+                .params
+                .iter()
+                .zip(&entry.parameter_definition_ids)
+            {
+                bindings.parameter_definitions.push((
+                    std::ptr::from_ref(&param.span) as usize,
+                    definition_id.clone(),
+                ));
+            }
+        }
+        bindings
+    }
 }
 
 #[derive(Clone)]
@@ -260,20 +290,33 @@ thread_local! {
 }
 
 pub(crate) fn analyze_program(program: &Program) -> Arc<CallableAnalysis> {
-    let (definitions, scopes, references) = resolve::resolve_callable_summaries(program);
-    let key = analysis_key(program, &definitions, &scopes, &references);
+    let summaries = resolve::resolve_callable_summaries(program);
+    let key = analysis_key(
+        program,
+        &summaries.definitions,
+        &summaries.scopes,
+        &summaries.references,
+    );
     ANALYSIS_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // A replacement Program can have the same key and different task storage.
         if let Some((cached_key, analysis)) = cache.as_ref()
             && cached_key == &key
+            && analysis.live_bindings
+                == LiveBindings::from_task_entries(&task_entries(
+                    program,
+                    &summaries.definitions,
+                    &summaries.scopes,
+                    |task| summaries.task_definition_id(task),
+                ))
         {
             return Arc::clone(analysis);
         }
         let analysis = Arc::new(build_from_resolver_authority(
             program,
-            definitions,
-            scopes,
-            references,
+            summaries.definitions,
+            summaries.scopes,
+            summaries.references,
         ));
         *cache = Some((key, Arc::clone(&analysis)));
         analysis
@@ -363,9 +406,12 @@ impl CallableAnalysis {
         references: Vec<ResolveReferenceSummary>,
         call_occurrences: Vec<ResolveCallOccurrenceSummary>,
     ) -> Self {
-        let tasks = task_entries(program, &definitions, &scopes);
+        let tasks = task_entries(program, &definitions, &scopes, |task| {
+            resolve::resolver_task_definition_id(program, task)
+        });
         let known_types = known_type_names(program);
         let mut analysis = Self {
+            live_bindings: LiveBindings::from_task_entries(&tasks),
             resolver_definitions: definitions.clone(),
             resolver_scopes: scopes.clone(),
             resolver_references: references.clone(),
@@ -385,26 +431,10 @@ impl CallableAnalysis {
                 .insert(definition.id.clone(), definition.semantic_identity.clone());
         }
         for entry in &tasks {
-            analysis.task_definition_bindings.push((
-                std::ptr::from_ref(entry.task) as usize,
-                entry.definition_id.clone(),
-                entry.definition_semantic_identity.clone(),
-            ));
             analysis.task_scope_semantic_bindings.insert(
                 entry.definition_semantic_identity.clone(),
                 entry.callable_scope_semantic_identity.clone(),
             );
-            for (param, definition_id) in entry
-                .task
-                .params
-                .iter()
-                .zip(&entry.parameter_definition_ids)
-            {
-                analysis.parameter_definition_bindings.push((
-                    std::ptr::from_ref(&param.span) as usize,
-                    definition_id.clone(),
-                ));
-            }
         }
 
         let mut receivers = Vec::new();
@@ -1381,7 +1411,8 @@ impl CallableAnalysis {
 
     pub(crate) fn definition_id_for_task(&self, task: &Task) -> Option<&str> {
         let task_identity = std::ptr::from_ref(task) as usize;
-        self.task_definition_bindings
+        self.live_bindings
+            .task_definitions
             .iter()
             .find(|(identity, _, _)| *identity == task_identity)
             .map(|(_, definition_id, _)| definition_id.as_str())
@@ -1389,7 +1420,8 @@ impl CallableAnalysis {
 
     fn semantic_definition_identity_for_task(&self, task: &Task) -> Option<&str> {
         let task_identity = std::ptr::from_ref(task) as usize;
-        self.task_definition_bindings
+        self.live_bindings
+            .task_definitions
             .iter()
             .find(|(identity, _, _)| *identity == task_identity)
             .map(|(_, _, semantic_identity)| semantic_identity.as_str())
@@ -1397,7 +1429,8 @@ impl CallableAnalysis {
 
     pub(crate) fn definition_id_for_span(&self, span: &Span) -> Option<&str> {
         let span_identity = std::ptr::from_ref(span) as usize;
-        self.parameter_definition_bindings
+        self.live_bindings
+            .parameter_definitions
             .iter()
             .find(|(identity, _)| *identity == span_identity)
             .map(|(_, definition_id)| definition_id.as_str())
@@ -2405,6 +2438,7 @@ fn task_entries<'a>(
     program: &'a Program,
     definitions: &[ResolveDefinitionSummary],
     scopes: &[ResolveScopeSummary],
+    task_definition_id: impl Fn(&Task) -> String,
 ) -> Vec<TaskEntry<'a>> {
     fn collect<'a>(items: &'a [Item], file: &'a str, out: &mut Vec<(&'a Task, &'a str)>) {
         for item in items {
@@ -2421,7 +2455,7 @@ fn task_entries<'a>(
     }
     raw.into_iter()
         .filter_map(|(task, file)| {
-            let definition_id = resolve::resolver_task_definition_id(program, task);
+            let definition_id = task_definition_id(task);
             let definition = definitions
                 .iter()
                 .find(|definition| definition.id == definition_id)?;
@@ -3943,6 +3977,7 @@ task run -> UInt {
         }
         for required in [
             "resolver_task_definition_id(program, task)",
+            "summaries.task_definition_id(task)",
             "owner_semantic_identity == definition.semantic_identity",
             "semantic_definition_identity_for_task",
             "application_authorities",
@@ -4017,7 +4052,7 @@ task run -> UInt {
             (
                 "span-selected resolver task",
                 callable.replacen(
-                    "let definition_id = resolve::resolver_task_definition_id(program, task);",
+                    "let definition_id = task_definition_id(task);",
                     "let definition_id = definitions.iter().find(|definition| same_public_span_projection(&definition.source_span, &task.span))?.id.clone();",
                     1,
                 ),
@@ -5270,6 +5305,156 @@ task run_right -> UInt {
             corrupt
                 .verify()
                 .contains(&"callable_fact_identity_not_unique_v0")
+        );
+    }
+
+    #[test]
+    fn cache_rebuilds_live_bindings_for_equal_same_address_program() {
+        fn parse_program() -> crate::ast::Program {
+            let parsed = parse_source(
+                "same-address.hum",
+                include_str!("../fixtures/callable/session_al_wrong_input_fail.hum"),
+            );
+            assert!(parsed.diagnostics.is_empty());
+            crate::ast::Program {
+                files: vec![parsed.file],
+            }
+        }
+
+        fn first_task(program: &crate::ast::Program) -> &crate::ast::Task {
+            let Item::Task(task) = &program.files[0].items[0] else {
+                panic!("fixture must start with a parameterized task");
+            };
+            assert_eq!(task.name, "text_task");
+            task
+        }
+
+        super::ANALYSIS_CACHE.with(|cache| *cache.borrow_mut() = None);
+        let mut program = parse_program();
+        let replacement = parse_program();
+        assert_eq!(program, replacement);
+        let program_address = std::ptr::from_ref(&program);
+        let original_task = first_task(&program);
+        let replacement_task = first_task(&replacement);
+        let replacement_address = std::ptr::from_ref(replacement_task);
+        assert!(!std::ptr::eq(original_task, replacement_task));
+        assert!(!std::ptr::eq(
+            &original_task.params[0].span,
+            &replacement_task.params[0].span
+        ));
+
+        let original = analyze_program(&program);
+        assert!(Arc::ptr_eq(&original, &analyze_program(&program)));
+
+        program = replacement;
+        assert_eq!(std::ptr::from_ref(&program), program_address);
+        let task = first_task(&program);
+        assert_eq!(std::ptr::from_ref(task), replacement_address);
+        let param_span = &task.params[0].span;
+        let definitions = resolve::resolve_definition_summaries(&program, &[]);
+        let scopes = resolve::resolve_scope_summaries(&program, &[]);
+        let references = resolve::resolve_reference_summaries(&program, &[]);
+        let key = super::analysis_key(&program, &definitions, &scopes, &references);
+        super::ANALYSIS_CACHE.with(|cache| {
+            assert!(cache.borrow().as_ref().unwrap().0 == key);
+        });
+
+        let observed = analyze_program(&program);
+        let fresh = super::build_from_resolver_authority(&program, definitions, scopes, references);
+        let fresh_bindings = (
+            fresh.definition_id_for_task(task),
+            fresh.semantic_definition_identity_for_task(task),
+            fresh.definition_id_for_span(param_span),
+        );
+        assert!(
+            fresh_bindings.0.is_some() && fresh_bindings.1.is_some() && fresh_bindings.2.is_some()
+        );
+        assert_eq!(
+            (
+                observed.definition_id_for_task(task),
+                observed.semantic_definition_identity_for_task(task),
+                observed.definition_id_for_span(param_span),
+            ),
+            fresh_bindings,
+            "equal cache key returned stale live bindings"
+        );
+        assert!(!Arc::ptr_eq(&observed, &original));
+        assert!(Arc::ptr_eq(&observed, &analyze_program(&program)));
+
+        for item in &program.files[0].items {
+            let Item::Task(task) = item else {
+                panic!("fixture must contain only tasks");
+            };
+            assert_eq!(
+                observed.definition_id_for_task(task),
+                fresh.definition_id_for_task(task)
+            );
+            assert_eq!(
+                observed.semantic_definition_identity_for_task(task),
+                fresh.semantic_definition_identity_for_task(task)
+            );
+            for param in &task.params {
+                assert_eq!(
+                    observed.definition_id_for_span(&param.span),
+                    fresh.definition_id_for_span(&param.span)
+                );
+            }
+        }
+
+        assert!(!fresh.resolver_definitions.is_empty());
+        assert!(!fresh.resolver_scopes.is_empty());
+        assert!(!fresh.resolver_references.is_empty());
+        assert!(!fresh.resolver_call_occurrences.is_empty());
+        assert!(!fresh.diagnostics.is_empty());
+        assert_eq!(observed.resolver_definitions, fresh.resolver_definitions);
+        assert_eq!(observed.resolver_scopes, fresh.resolver_scopes);
+        assert_eq!(observed.resolver_references, fresh.resolver_references);
+        assert_eq!(
+            observed.resolver_call_occurrences,
+            fresh.resolver_call_occurrences
+        );
+        assert_eq!(observed.json("type_check"), fresh.json("type_check"));
+    }
+
+    #[test]
+    fn retained_task_definitions_match_fresh_resolver_join() {
+        let parsed = parse_source(
+            "lexical-callables.hum",
+            include_str!("../fixtures/callable/session_al_lexical_identity_pass.hum"),
+        );
+        assert!(parsed.diagnostics.is_empty());
+        let program = crate::ast::Program {
+            files: vec![parsed.file],
+        };
+        let summaries = resolve::resolve_callable_summaries(&program);
+        let retained = super::task_entries(
+            &program,
+            &summaries.definitions,
+            &summaries.scopes,
+            |task| summaries.task_definition_id(task),
+        );
+        let fresh = super::task_entries(
+            &program,
+            &summaries.definitions,
+            &summaries.scopes,
+            |task| resolve::resolver_task_definition_id(&program, task),
+        );
+        let increments = retained
+            .iter()
+            .filter(|entry| entry.task.name == "increment")
+            .collect::<Vec<_>>();
+        assert_eq!(increments.len(), 2);
+        assert_ne!(increments[0].definition_id, increments[1].definition_id);
+        assert_ne!(
+            increments[0].definition_semantic_identity,
+            increments[1].definition_semantic_identity
+        );
+        let retained_bindings = super::LiveBindings::from_task_entries(&retained);
+        assert_eq!(retained_bindings.task_definitions.len(), 5);
+        assert_eq!(retained_bindings.parameter_definitions.len(), 4);
+        assert_eq!(
+            retained_bindings,
+            super::LiveBindings::from_task_entries(&fresh)
         );
     }
 
