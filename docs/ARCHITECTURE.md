@@ -184,12 +184,11 @@ traversal, namespace, ADS, empty-component, trailing-dot/space, and normalized
 DOS-device aliases. This evidence is deliberately weaker than locality:
 accepted Path arguments and exact native `files.read=<path>` grant payloads
 remain `locality_unclassified`. Duplicate identical grants are idempotent,
-two distinct payloads reject, and exact deny wins. No metadata, open,
-canonicalization, contents, general Path API, or non-Windows file support is
-added by that boundary.
+two distinct payloads reject, and exact deny wins. This lexical boundary
+performs no metadata query, open, canonicalization, or content read.
 
-Session AC adds one isolated bootstrap adapter that may narrow the internal
-status to threat-scoped `fixed_local_v0`. Under a trusted Windows kernel,
+Session AC defined the evidence criteria for threat-scoped `fixed_local_v0`
+in an isolated Windows classifier. Under a trusted Windows kernel,
 storage-driver stack, and non-deceptive hypervisor, the complete observable
 backing chain must contain no mapped, network, fabric, file-backed, virtual,
 removable, or unknown layer. `GetDriveTypeW` and `QueryDosDeviceW` are only
@@ -197,24 +196,40 @@ preliminary evidence. A zero-access synthesized volume handle must report no
 type-2 storage dependency and a complete nonempty extent list; every synthesized
 physical-disk handle must report non-removable ATA, SATA, or NVMe; and the drive
 type/mapping must be identical after inspection. Everything else remains
-unclassified. The main crate denies unsafe code by default; WO22 Unit B locally
-allows only its single reviewed JIT invocation boundary. Candidate paths are
-never opened, and this is not a portable Path model, target-availability claim,
-or filesystem sandbox.
+unclassified. The main crate denies unsafe code by default and WO22 Unit B
+locally allows only its single reviewed JIT invocation boundary. The Windows
+classifier opens only the synthesized devices. The criteria carry no portable
+Path, target-availability, or filesystem-sandbox guarantee.
 
 Session AD adds the first bounded file operation:
-`files_read_text(path: Path) -> Result Text, FileReadError`. The operation is
-reachable only through complete `files.read` task/caller/app source closure and
-one exact matching native operator grant; default or explicit deny wins and a
-different grant is outside authority before candidate access. The runner
-revalidates the AB lexical class and AC `fixed_local_v0` evidence before the
-safe file adapter examines components. The adapter rejects every reparse,
-symlink, junction, directory, or non-file path, performs one read-only file
-open, reads at most 1 MiB, and decodes strict UTF-8. Failures are typed and
-causal. Core records `file` and the target mapping remains the reserved
-`os.filesystem` family rather than an availability, portability, profile, or
-sandbox claim. Concurrent path mutation remains outside the alpha threat
-model.
+`files_read_text(path: Path) -> Result Text, FileReadError`. The fixed-arity
+`files_read_text_bounded(path, max_bytes)` shares its authority and locality
+gates. It checks the requested limit on bytes from the identity-bound handle
+and reserves one byte of the 1 MiB ceiling for the overflow probe. Either
+operation requires complete `files.read` task/caller/app source authority and
+one exact matching native operator grant. Default or explicit deny wins.
+After grant matching, the runner revalidates the path and observes locality.
+On Linux, the classifier can query candidate metadata at this point, before
+the attestation and requested-limit decisions. The gate admits
+`fixed_local_v0` proof if available. Current classifiers produce no such
+proof, so the live route requires an operator locality attestation that
+matches both the grant and the revalidated path. The runner records this as
+`external-trust`.
+
+A grant, locality, or requested-limit refusal prevents the adapter from
+walking components or opening content. The runner never reaches the identity
+bind on those paths. After the gates pass, the adapter still rejects reparse
+points, symlinks, junctions, directories, and other non-files. It opens the
+file read-only. The runner binds the opened handle to the walked file
+identity, then checks the opened file's backing-device identity against the
+locality observations. Under `external-trust`, missing observations from the
+locality classifier do not by themselves block the read. Contradictory
+backing-device evidence causes refusal before any content bytes are read.
+Reads are bounded to 1 MiB and decoded as strict UTF-8. Failures are typed
+and causal. Core records `file` and the target mapping remains the
+reserved `os.filesystem` family rather than an availability, portability,
+profile, or sandbox claim. Concurrent path mutation remains outside the alpha
+threat model.
 
 Session AF replaces the split Predicate v1 string recognizer/evaluator with one
 shared Predicate v2 fact. The fact owns the exact horizontal-whitespace

@@ -5,6 +5,7 @@ use crate::ast::{App, Item, Program, Section, SectionLine, Task};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, DiagnosticOccurrence, Span};
 use crate::graph::is_meaningful_line_text;
 use crate::node_id;
+use crate::resolve::ResolveCallOccurrenceSummary;
 
 pub(crate) const CAPABILITY_IDS: &[&str] = &["stdout.write", "clock.replay", "files.read"];
 
@@ -471,7 +472,7 @@ pub(crate) fn entry_diagnostics(program: &Program, entry_name: &str) -> Vec<Diag
             missing_replay_source_diagnostic(None, origin, &call_span, false, true),
         );
     }
-    if let Some((origin_task, call_span)) =
+    if let Some((origin_task, resolver_call)) =
         reachable_file_call(&graph, &node.task.name, &mut BTreeSet::new())
         && !graph.tasks[&origin_task]
             .capabilities
@@ -482,7 +483,7 @@ pub(crate) fn entry_diagnostics(program: &Program, entry_name: &str) -> Vec<Diag
             crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(99),
             format!("entry={}:file_task={origin_task}", task.name),
             vec![task.name.clone(), origin_task],
-            missing_file_source_diagnostic(None, origin, &call_span, false, true),
+            missing_file_source_diagnostic(None, origin, resolver_call, false, true),
         );
     }
     let closures = compute_closures(&graph);
@@ -975,7 +976,7 @@ fn analyze_app(program: &Program, app: &App, start: &Task) -> CapabilityAnalysis
                 let diagnostic_index = sink.push_pending(missing_file_source_diagnostic(
                     Some(app),
                     node.task,
-                    &resolver_call.exact_call_span,
+                    resolver_call,
                     task_covers,
                     app_covers,
                 ));
@@ -1374,8 +1375,13 @@ fn analyze_unrooted_operations(program: &Program) -> CapabilityAnalysis {
             for resolver_call in &node.file_calls {
                 let call_span = &resolver_call.exact_call_span;
                 let task_covers = node.capabilities.contains_key(&SourceCapability::FilesRead);
-                let diagnostic =
-                    missing_file_source_diagnostic(None, node.task, call_span, task_covers, false);
+                let diagnostic = missing_file_source_diagnostic(
+                    None,
+                    node.task,
+                    resolver_call,
+                    task_covers,
+                    false,
+                );
                 let route = file_operation_route(
                     program,
                     None,
@@ -1443,7 +1449,9 @@ fn build_task_graph<'a>(program: &Program, items: &'a [Item]) -> TaskGraph<'a> {
             match resolver_call.target_definition_id.as_str() {
                 "builtin_stdout_write" => output_calls.push(resolver_call.clone()),
                 "builtin_clock_replay_tick" => replay_calls.push(resolver_call.clone()),
-                "builtin_files_read_text" => file_calls.push(resolver_call.clone()),
+                "builtin_files_read_text" | "builtin_files_read_text_bounded" => {
+                    file_calls.push(resolver_call.clone());
+                }
                 target => {
                     if let Some(callee) = target_tasks.get(target) {
                         calls.push(CallEdge {
@@ -1807,17 +1815,17 @@ fn reachable_replay_call(
     None
 }
 
-fn reachable_file_call(
-    graph: &TaskGraph<'_>,
+fn reachable_file_call<'graph>(
+    graph: &'graph TaskGraph<'_>,
     task_name: &str,
     visited: &mut BTreeSet<String>,
-) -> Option<(String, Span)> {
+) -> Option<(String, &'graph ResolveCallOccurrenceSummary)> {
     if !visited.insert(task_name.to_string()) {
         return None;
     }
     let node = graph.tasks.get(task_name)?;
     if let Some(call) = node.file_calls.first() {
-        return Some((task_name.to_string(), call.exact_call_span.clone()));
+        return Some((task_name.to_string(), call));
     }
     for call in &node.calls {
         if let Some(found) = reachable_file_call(graph, &call.callee, visited) {
@@ -2301,10 +2309,14 @@ fn missing_replay_source_diagnostic(
 fn missing_file_source_diagnostic(
     app: Option<&App>,
     task: &Task,
-    call_span: &Span,
+    resolver_call: &ResolveCallOccurrenceSummary,
     task_covers: bool,
     app_covers: bool,
 ) -> Diagnostic {
+    let callee = resolver_call
+        .target_definition_id
+        .strip_prefix("builtin_")
+        .expect("exact file-read builtin target");
     let (missing, verb) = match (task_covers, app_covers) {
         (false, false) => ("the task and app declarations", "do"),
         (false, true) => ("the task declaration", "does"),
@@ -2314,9 +2326,9 @@ fn missing_file_source_diagnostic(
     let mut diagnostic = Diagnostic::error(
         DiagnosticCode::FILE_CAPABILITY_UNDECLARED,
         format!(
-            "`files_read_text` requires exact `files.read` source authority, but {missing} {verb} not cover this call"
+            "`{callee}` requires exact `files.read` source authority, but {missing} {verb} not cover this call"
         ),
-        Some(call_span.clone()),
+        Some(resolver_call.exact_call_span.clone()),
     )
     .with_related_span(
         format!("calling task `{}` authority boundary", task.name),

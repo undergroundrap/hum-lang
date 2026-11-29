@@ -2441,6 +2441,7 @@ impl<'program> ResolverContext<'program> {
                 "stdout_write"
                     | "clock_replay_tick"
                     | "files_read_text"
+                    | "files_read_text_bounded"
                     | "text_split"
                     | "uint_to_text"
                     | "int_to_text"
@@ -2466,7 +2467,9 @@ impl<'program> ResolverContext<'program> {
                 Some(match builtin_name {
                     "stdout_write" => "session_z_stdout_builtin_v0",
                     "clock_replay_tick" => "session_aa_runner_replay_builtin_v0",
-                    "files_read_text" => "session_ad_exact_file_read_builtin_v0",
+                    "files_read_text" | "files_read_text_bounded" => {
+                        "session_ad_exact_file_read_builtin_v0"
+                    }
                     "text_split" => "session_z_text_split_builtin_v0",
                     "uint_to_text" => "session_z_uint_to_text_builtin_v0",
                     "int_to_text" => "session_z_int_to_text_builtin_v0",

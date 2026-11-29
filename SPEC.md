@@ -134,24 +134,39 @@ namespace, ADS, trailing-dot/space, empty-component, and normalized DOS-device
 spellings. The value has no source construction, display, conversion,
 comparison, storage, return, or path API. One exact native
 `--allow files.read=<path>` payload may be parsed idempotently and exact
-`--deny files.read` wins. Session AC may narrow either internal status from
-`locality_unclassified` to threat-scoped `fixed_local_v0` only when stable
-drive/mapping observations, an empty storage-dependency query, a complete
-nonempty extent list, and non-removable ATA/SATA/NVMe descriptors for every
-backing disk all agree. Under its trusted-kernel/storage-driver/non-deceptive-
-hypervisor boundary, this excludes observable mapped, network, fabric,
-file-backed, virtual, removable, and unknown layers. Classification opens only
-synthesized query-only volume/disk devices with desired access zero; it neither
-performs nor authorizes candidate metadata, candidate open, or file reads.
-Session AD adds exactly
-`files_read_text(path: Path) -> Result Text, FileReadError`. Source authority
-must cover `files.read` through the task/caller/app closure, and operator
-consent must be one matching native `files.read=<path>` grant with deny-wins
-precedence. Lexical revalidation and `fixed_local_v0` complete before candidate
-access. The reader rejects reparse components, directories, missing or
-non-files, reads at most 1 MiB through one read-only open, and decodes strict
-UTF-8. This is a Windows bootstrap adapter, not portable IO or a filesystem
-sandbox.
+`--deny files.read` wins. Session AC defined the criteria for threat-scoped
+`fixed_local_v0`. The stable drive and mapping observations, empty
+storage-dependency result, complete nonempty extent list, and non-removable
+ATA/SATA/NVMe descriptors for every backing disk must all agree. Under the
+assumed trusted kernel, storage-driver stack, and non-deceptive hypervisor,
+those conditions exclude observable mapped, network, fabric,
+file-backed, virtual, removable, and unknown layers. The Windows classifier
+queries only synthesized volume and disk devices with desired access zero.
+The exact file-read builtins are
+`files_read_text(path: Path) -> Result Text, FileReadError` and
+`files_read_text_bounded(path: Path, max_bytes: UInt) -> Result Text, FileReadError`.
+Source authority must cover `files.read` through the task/caller/app closure.
+Operator consent must be one matching native `files.read=<path>` grant with
+deny-wins precedence. After exact grant matching, the runner revalidates the path and
+observes locality. On Linux, the classifier can query candidate metadata
+before the attestation and requested-limit decisions. The locality gate
+allows fixed-local proof, but current classifiers supply none. The live route
+requires an attestation matching both the exact grant and the revalidated
+path and records `external-trust`.
+
+Grant, locality, and requested-limit refusals precede the adapter's component
+walk and content open and the runner's identity bind. The adapter rejects
+reparse components, directories, missing or non-files. The runner binds the
+opened read-only handle to the walked file identity, then checks the opened
+file's backing-device identity against the locality observations. Under
+`external-trust`, missing observations from the locality classifier do not
+by themselves block a read. Contradictory backing-device evidence causes
+refusal before any content bytes are read. Reads are bounded to 1 MiB and
+decoded as strict UTF-8. The bounded form accepts limits from 0 through
+1,048,575 bytes and uses one byte of the hard read ceiling to detect
+overflow on that handle.
+The one-argument form retains its fixed ceiling. This file-read surface
+carries no portability or filesystem sandbox guarantee.
 
 ### Type
 

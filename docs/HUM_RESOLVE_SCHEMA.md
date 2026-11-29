@@ -155,7 +155,7 @@ V0 reference kinds include:
 - `resolved_v0`
 - `external_reference_v0`
 - `builtin_reference_v0` for exact `stdout_write`, `clock_replay_tick`, and
-  `files_read_text` built-in callees
+  `files_read_text` and `files_read_text_bounded` built-in callees
 - `unresolved_v0`
 - `resolved_immutable_place_v0`
 

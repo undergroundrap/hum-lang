@@ -226,29 +226,57 @@ traversal, ADS, empty-component, trailing-dot/space, and DOS-device classes
 pinned by the Work Order before host access. One exact native
 `--allow files.read=<path>` payload is retained separately from the Path input;
 duplicates are idempotent, distinct payloads reject, and exact
-`--deny files.read` wins. Both facts begin `locality_unclassified`. Session AC's
-isolated Windows adapter may narrow an internal status to threat-scoped
-`fixed_local_v0` only when stable drive/mapping observations, an empty storage
-dependency result, a complete bounded extent list, and non-removable
-ATA/SATA/NVMe descriptors for every backing disk agree. It opens only
-synthesized volume/disk devices with desired access zero and never opens the
-candidate path. This supports no candidate metadata, file read, portable
-locality, or filesystem-sandbox claim. Non-Windows Path execution remains
-unavailable.
+`--deny files.read` wins. Both facts begin `locality_unclassified`. Session AC
+defined criteria for threat-scoped `fixed_local_v0` based on stable Windows
+drive/mapping observations, an empty storage dependency result, a complete
+bounded extent list, and non-removable ATA/SATA/NVMe descriptors for every
+backing disk. The Windows classifier queries synthesized volume and disk
+devices without opening the candidate.
 
-Session AD permits the otherwise opaque Path to appear only as the sole
-argument of `files_read_text(path: Path) -> Result Text, FileReadError` on the
-structural start task. H0631 requires complete `files.read` source closure;
-H0641 owns the exact Path argument type (H0632 retired); and H0633 reserves
-the builtin name.
+The structural start task can pass its otherwise opaque Path directly as
+the first argument of either exact file-read builtin.
+
+```hum
+files_read_text(path: Path) -> Result Text, FileReadError
+files_read_text_bounded(path: Path, max_bytes: UInt) -> Result Text, FileReadError
+```
+
+Both require complete `files.read` source closure (H0631) and use the ordinary
+arity and argument-type diagnostics (H0640 and H0641). H0633 reserves both names.
 Default or exact operator denial returns `FileReadError.denied`, while a
-different exact native grant returns `FileReadError.outside_grant`, before
-candidate access. Lexical or reparse rejection is `unsafe_path`; unsupported or
-unclassified locality is `unavailable`; and candidate outcomes are
-`not_found`, `not_file`, `too_large`, `invalid_utf8`, or `io_failed`. The
-adapter performs one read-only file open only after the authority and
-`fixed_local_v0` gates, reads at most 1 MiB, and accepts strict UTF-8. There is
-no directory, write, glob, recursive, current-directory, portable-IO, or
+different exact native grant returns `FileReadError.outside_grant`. After
+exact grant matching, the runner revalidates the path and observes locality.
+On Linux, the classifier can query candidate metadata before the attestation
+and requested-limit decisions. The gate can accept `fixed_local_v0` proof.
+Current classifiers produce no such proof, so the runner requires an
+exact-path locality attestation matching the grant and the revalidated path.
+It records that decision as `external-trust`. Without a matching
+attestation, unproven locality produces `unavailable`.
+
+A grant or locality refusal stops the operation before the adapter walks
+components or opens content and before the runner binds the handle. After
+the gates pass, the runner binds the opened read-only handle to the walked
+file identity, then checks the opened file's backing-device identity against
+the locality observations. Under `external-trust`, missing observations from
+the locality classifier do not by themselves block a read. Contradictory
+backing-device evidence causes refusal before any content bytes are read.
+Reads are bounded to 1 MiB and decoded as strict UTF-8. Lexical or reparse
+rejection is `unsafe_path`. Candidate failures include
+`not_found`, `not_file`, `too_large`, `invalid_utf8`, and `io_failed`.
+
+The bounded form accepts limits from 0 through 1,048,575 bytes. Zero accepts
+only an empty file. An out-of-range limit produces `FileReadError.limit_out_of_range`
+after the locality decision. It stops before the adapter's walk and content
+open and before the runner's identity bind. The reader uses the opened
+handle and observes up to one byte beyond the requested limit while staying
+within the 1 MiB ceiling. A read error before EOF or confirmed overflow
+produces `io_failed`. Observing an extra byte produces `too_large` before
+decoding. EOF at or below the limit succeeds only for valid UTF-8. Bounded
+failures include the evaluated byte limit in their context. In JSON run
+evidence, `requested_byte_limit` is separate from `byte_count`, which counts
+the UTF-8 bytes returned and is zero on a failed read.
+
+There is no directory, write, glob, recursive, current-directory, portable-IO, or
 filesystem-sandbox surface.
 
 ### `type`

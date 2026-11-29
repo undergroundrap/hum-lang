@@ -31,6 +31,16 @@ pub(crate) struct DirectCall {
     pub source_offset: usize,
 }
 
+impl DirectCall {
+    pub(crate) fn argument_text(&self) -> Option<&str> {
+        self.source
+            .strip_prefix(&self.callee)?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FailureVariant {
     pub root: String,
@@ -380,22 +390,24 @@ fn insert_session_z_builtins(out: &mut BTreeMap<String, TaskFailureSignature>) {
             resolver_target_id: Some("builtin_clock_replay_tick".to_string()),
         },
     );
-    out.insert(
-        "files_read_text".to_string(),
-        TaskFailureSignature {
-            name: "files_read_text".to_string(),
-            success_type: Some("Text".to_string()),
-            error_root: Some("FileReadError".to_string()),
-            span: Span {
-                file: "<builtin:files_read_text>".to_string(),
-                line: 1,
-                column: 1,
+    for name in ["files_read_text", "files_read_text_bounded"] {
+        out.insert(
+            name.to_string(),
+            TaskFailureSignature {
+                name: name.to_string(),
+                success_type: Some("Text".to_string()),
+                error_root: Some("FileReadError".to_string()),
+                span: Span {
+                    file: format!("<builtin:{name}>"),
+                    line: 1,
+                    column: 1,
+                },
+                semantic_identity: Some(format!("builtin-task:{name}")),
+                resolver_definition_id: None,
+                resolver_target_id: Some(format!("builtin_{name}")),
             },
-            semantic_identity: Some("builtin-task:files_read_text".to_string()),
-            resolver_definition_id: None,
-            resolver_target_id: Some("builtin_files_read_text".to_string()),
-        },
-    );
+        );
+    }
     out.insert(
         "text_split".to_string(),
         TaskFailureSignature {
@@ -1031,6 +1043,11 @@ fn parse_direct_call(text: &str) -> Option<DirectCall> {
     }
     for argument in split_arguments(args) {
         let argument = argument.trim();
+        // For the bounded reader, the full type check owns malformed argument
+        // slots. Keep the source spelling so it can diagnose their shape.
+        if argument.is_empty() && callee == "files_read_text_bounded" {
+            continue;
+        }
         if argument.is_empty()
             || ["borrow", "change", "consume", "try", "fail"]
                 .iter()
@@ -1301,7 +1318,7 @@ pub(crate) fn has_stray_empty_argument(text: &str) -> bool {
 
 /// Quote-aware comma split that preserves empty segments. The scan is
 /// escape-aware per decision 0022: `\"` never terminates the literal.
-fn split_call_argument_segments(text: &str) -> Vec<&str> {
+pub(crate) fn split_call_argument_segments(text: &str) -> Vec<&str> {
     let mut arguments = Vec::new();
     let mut start = 0usize;
     let mut depth = 0isize;

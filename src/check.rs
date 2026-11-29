@@ -144,16 +144,30 @@ fn check_task(parsed: &ParseOutput, item: &Item, task: &Task, diagnostics: &mut 
         );
     }
 
-    if task.name == "files_read_text" {
-        emit(diagnostics, crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(105), "task_name",
+    let file_reader_signature = match task.name.as_str() {
+        "files_read_text" => Some("files_read_text(path: Path) -> Result Text, FileReadError"),
+        "files_read_text_bounded" => Some(
+            "files_read_text_bounded(path: Path, max_bytes: UInt) -> Result Text, FileReadError",
+        ),
+        _ => None,
+    };
+    if let Some(signature) = file_reader_signature {
+        emit(
+            diagnostics,
+            crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(105),
+            "task_name",
             Diagnostic::error(
                 DiagnosticCode::RESERVED_FILE_READ_BUILTIN_NAME,
-                "task `files_read_text` redeclares Hum's reserved hardened file-read built-in",
+                format!(
+                    "task `{}` redeclares Hum's reserved hardened file-read built-in",
+                    task.name
+                ),
                 Some(task.span.clone()),
             )
-            .with_help(
-                "Rename this user task; `files_read_text` is reserved for `files_read_text(path: Path) -> Result Text, FileReadError`.",
-            ),
+            .with_help(format!(
+                "Rename this user task; `{}` is reserved for `{signature}`.",
+                task.name,
+            )),
         );
     }
 
