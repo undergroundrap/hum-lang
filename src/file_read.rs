@@ -4,8 +4,21 @@ use std::io::Read;
 
 use crate::native_path::{ValidatedNativePath, validate_native_path};
 
-#[cfg(any(windows, unix, test))]
 pub(crate) const FILE_READ_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileReadLimit(Option<usize>);
+
+impl FileReadLimit {
+    pub(crate) const LEGACY: Self = Self(None);
+
+    pub(crate) fn requested(max_bytes: i64) -> Result<Self, FileReadAdapterError> {
+        if !(0..FILE_READ_LIMIT_BYTES as i64).contains(&max_bytes) {
+            return Err(FileReadAdapterError::LimitOutOfRange);
+        }
+        Ok(Self(Some(max_bytes as usize)))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileReadAdapterError {
@@ -17,6 +30,9 @@ pub(crate) enum FileReadAdapterError {
     NotFile,
     #[cfg(any(windows, unix, test))]
     TooLarge,
+    #[cfg(any(windows, unix, test))]
+    RequestedLimitExceeded,
+    LimitOutOfRange,
     #[cfg(any(windows, unix, test))]
     InvalidUtf8,
     IdentityUnavailable,
@@ -35,7 +51,8 @@ impl FileReadAdapterError {
             #[cfg(any(windows, unix, test))]
             Self::NotFile => "not_file",
             #[cfg(any(windows, unix, test))]
-            Self::TooLarge => "too_large",
+            Self::TooLarge | Self::RequestedLimitExceeded => "too_large",
+            Self::LimitOutOfRange => "limit_out_of_range",
             #[cfg(any(windows, unix, test))]
             Self::InvalidUtf8 => "invalid_utf8",
             Self::IdentityUnavailable => "identity_unavailable",
@@ -55,6 +72,9 @@ impl FileReadAdapterError {
             Self::NotFile => "candidate_is_not_one_regular_file_v0",
             #[cfg(any(windows, unix, test))]
             Self::TooLarge => "one_mibibyte_limit_exceeded_v0",
+            #[cfg(any(windows, unix, test))]
+            Self::RequestedLimitExceeded => "requested_byte_limit_exceeded_v0",
+            Self::LimitOutOfRange => "requested_byte_limit_out_of_range_v0",
             #[cfg(any(windows, unix, test))]
             Self::InvalidUtf8 => "strict_utf8_decode_failed_v0",
             Self::IdentityUnavailable => "file_identity_unavailable_before_read_v0",
@@ -197,7 +217,11 @@ pub(crate) struct OpenedCheckedFile {
 /// progress, never infer it from a missing identity.
 pub(crate) trait FileReadAdapter {
     fn open_checked(&mut self, path: &OsStr) -> Result<OpenedCheckedFile, OpenCheckedFailure>;
-    fn read_opened(&mut self, opened: OpenedCheckedFile) -> Result<String, FileReadAdapterError>;
+    fn read_opened(
+        &mut self,
+        opened: OpenedCheckedFile,
+        limit: FileReadLimit,
+    ) -> Result<String, FileReadAdapterError>;
 }
 
 /// Step 5 of the Slice A gate: bind the walked identity to the opened
@@ -307,7 +331,11 @@ impl FileReadAdapter for HostFileReadAdapter {
         ))
     }
 
-    fn read_opened(&mut self, _opened: OpenedCheckedFile) -> Result<String, FileReadAdapterError> {
+    fn read_opened(
+        &mut self,
+        _opened: OpenedCheckedFile,
+        _limit: FileReadLimit,
+    ) -> Result<String, FileReadAdapterError> {
         Err(FileReadAdapterError::IoFailed)
     }
 }
@@ -318,8 +346,12 @@ impl FileReadAdapter for HostFileReadAdapter {
         open_checked_windows_file(path)
     }
 
-    fn read_opened(&mut self, opened: OpenedCheckedFile) -> Result<String, FileReadAdapterError> {
-        read_opened_handle(opened)
+    fn read_opened(
+        &mut self,
+        opened: OpenedCheckedFile,
+        limit: FileReadLimit,
+    ) -> Result<String, FileReadAdapterError> {
+        read_opened_handle(opened, limit)
     }
 }
 
@@ -329,8 +361,12 @@ impl FileReadAdapter for HostFileReadAdapter {
         open_checked_unix_file(path)
     }
 
-    fn read_opened(&mut self, opened: OpenedCheckedFile) -> Result<String, FileReadAdapterError> {
-        read_opened_handle(opened)
+    fn read_opened(
+        &mut self,
+        opened: OpenedCheckedFile,
+        limit: FileReadLimit,
+    ) -> Result<String, FileReadAdapterError> {
+        read_opened_handle(opened, limit)
     }
 }
 
@@ -338,11 +374,14 @@ impl FileReadAdapter for HostFileReadAdapter {
 /// handle (1 MiB, strict UTF-8). A missing handle means no opened file was
 /// ever produced, so the identity required before the read is unavailable.
 #[cfg(any(windows, unix))]
-fn read_opened_handle(opened: OpenedCheckedFile) -> Result<String, FileReadAdapterError> {
+fn read_opened_handle(
+    opened: OpenedCheckedFile,
+    limit: FileReadLimit,
+) -> Result<String, FileReadAdapterError> {
     let handle = opened
         .handle
         .ok_or(FileReadAdapterError::IdentityUnavailable)?;
-    read_bounded_utf8(handle)
+    read_bounded_utf8(handle, limit)
 }
 
 #[cfg(any(windows, unix, test))]
@@ -398,16 +437,25 @@ where
     // the shared bounded UTF-8 decode. Production exposes the same split as
     // FileReadAdapter::open_checked / FileReadAdapter::read_opened.
     let reader = open()?;
-    read_bounded_utf8(reader)
+    read_bounded_utf8(reader, FileReadLimit::LEGACY)
 }
 
 #[cfg(any(windows, unix, test))]
-fn read_bounded_utf8<R: Read>(reader: R) -> Result<String, FileReadAdapterError> {
+fn read_bounded_utf8<R: Read>(
+    reader: R,
+    limit: FileReadLimit,
+) -> Result<String, FileReadAdapterError> {
+    // A requested limit leaves room for a byte beyond the payload budget.
+    // Only that byte can distinguish EOF from a prefix without trusting metadata.
+    let read_budget = limit.0.map_or(FILE_READ_LIMIT_BYTES, |bytes| bytes + 1);
     let mut bytes = Vec::new();
     reader
-        .take(FILE_READ_LIMIT_BYTES as u64)
+        .take(read_budget as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| FileReadAdapterError::IoFailed)?;
+    if limit.0.is_some_and(|max_bytes| bytes.len() > max_bytes) {
+        return Err(FileReadAdapterError::RequestedLimitExceeded);
+    }
     String::from_utf8(bytes).map_err(|_| FileReadAdapterError::InvalidUtf8)
 }
 
@@ -650,8 +698,8 @@ mod tests {
     use super::read_opened_handle;
     use super::{
         ComponentEvidence, ComponentKind, FILE_READ_LIMIT_BYTES, FileObjectIdentity,
-        FileReadAdapter, FileReadAdapterError, HostFileReadAdapter, OpenedCheckedFile,
-        read_bounded_utf8, read_validated_content, validate_component_evidence,
+        FileReadAdapter, FileReadAdapterError, FileReadLimit, HostFileReadAdapter,
+        OpenedCheckedFile, read_bounded_utf8, read_validated_content, validate_component_evidence,
     };
 
     fn directory() -> ComponentEvidence {
@@ -680,7 +728,7 @@ mod tests {
         let opened = adapter
             .open_checked(path)
             .map_err(|failure| failure.error)?;
-        adapter.read_opened(opened)
+        adapter.read_opened(opened, FileReadLimit::LEGACY)
     }
 
     #[test]
@@ -756,12 +804,100 @@ mod tests {
         assert_eq!(oversized_open_calls.get(), 0);
 
         let mut reader = Cursor::new(vec![b'b'; FILE_READ_LIMIT_BYTES + 1]);
-        let bounded = read_bounded_utf8(&mut reader).expect("bounded UTF-8 read");
+        let bounded =
+            read_bounded_utf8(&mut reader, FileReadLimit::LEGACY).expect("bounded UTF-8 read");
         assert_eq!(bounded.len(), FILE_READ_LIMIT_BYTES);
         assert_eq!(reader.position(), FILE_READ_LIMIT_BYTES as u64);
         let mut sentinel = [0u8; 1];
         reader.read_exact(&mut sentinel).expect("sentinel remains");
         assert_eq!(sentinel, [b'b']);
+    }
+
+    #[test]
+    fn requested_read_limit_checks_actual_bytes_and_never_exceeds_the_hard_ceiling() {
+        use std::io::Cursor;
+
+        let limit = FileReadLimit::requested(4).unwrap();
+        for bytes in [b"abc".as_slice(), b"abcd"] {
+            let mut reader = Cursor::new(bytes);
+            assert_eq!(
+                read_bounded_utf8(&mut reader, limit).unwrap().as_bytes(),
+                bytes
+            );
+            assert_eq!(reader.position(), bytes.len() as u64);
+        }
+
+        // The pre-open size gate can admit shorter metadata than the handle delivers.
+        validate_component_evidence(&[file(4)]).unwrap();
+        let mut grown = Cursor::new(b"abcdef");
+        assert_eq!(
+            read_bounded_utf8(&mut grown, limit),
+            Err(FileReadAdapterError::RequestedLimitExceeded)
+        );
+        assert_eq!(grown.position(), 5);
+
+        let largest = FileReadLimit::requested(FILE_READ_LIMIT_BYTES as i64 - 1).unwrap();
+        let mut reader = Cursor::new(vec![b'x'; FILE_READ_LIMIT_BYTES + 1]);
+        assert_eq!(
+            read_bounded_utf8(&mut reader, largest),
+            Err(FileReadAdapterError::RequestedLimitExceeded)
+        );
+        assert_eq!(reader.position(), FILE_READ_LIMIT_BYTES as u64);
+        for invalid in [-1, FILE_READ_LIMIT_BYTES as i64, i64::MAX] {
+            assert_eq!(
+                FileReadLimit::requested(invalid),
+                Err(FileReadAdapterError::LimitOutOfRange)
+            );
+        }
+    }
+
+    #[test]
+    fn requested_limit_distinguishes_empty_size_utf8_and_io_failures() {
+        use std::io::{self, Read};
+
+        struct FailsAfterPrefix(&'static [u8]);
+        impl Read for FailsAfterPrefix {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    Err(io::Error::other("injected read failure"))
+                } else {
+                    self.0.read(output)
+                }
+            }
+        }
+
+        let zero = FileReadLimit::requested(0).unwrap();
+        let one = FileReadLimit::requested(1).unwrap();
+        let two = FileReadLimit::requested(2).unwrap();
+        assert_eq!(read_bounded_utf8(b"".as_slice(), zero).unwrap(), "");
+        assert_eq!(read_bounded_utf8(b"".as_slice(), two).unwrap(), "");
+        assert_eq!(
+            read_bounded_utf8(b"a".as_slice(), zero),
+            Err(FileReadAdapterError::RequestedLimitExceeded)
+        );
+        let multibyte = b"\xc3\xa9".as_slice();
+        assert_eq!(
+            read_bounded_utf8(multibyte, two).unwrap().as_bytes(),
+            multibyte
+        );
+        assert_eq!(
+            read_bounded_utf8(multibyte, one),
+            Err(FileReadAdapterError::RequestedLimitExceeded)
+        );
+        assert_eq!(
+            read_bounded_utf8(b"\xff".as_slice(), one),
+            Err(FileReadAdapterError::InvalidUtf8)
+        );
+        assert_eq!(
+            read_bounded_utf8(b"\xffx".as_slice(), one),
+            Err(FileReadAdapterError::RequestedLimitExceeded)
+        );
+        for prefix in [b"".as_slice(), b"\xff"] {
+            assert_eq!(
+                read_bounded_utf8(FailsAfterPrefix(prefix), one),
+                Err(FileReadAdapterError::IoFailed)
+            );
+        }
     }
 
     #[test]
@@ -842,7 +978,7 @@ mod tests {
             opened_volume: None,
         };
         assert_eq!(
-            read_opened_handle(opened),
+            read_opened_handle(opened, FileReadLimit::LEGACY),
             Err(FileReadAdapterError::IdentityUnavailable)
         );
     }
@@ -1059,7 +1195,7 @@ mod tests {
             opened_identity: FileObjectIdentity::UnixDeviceInode { dev: 0, ino: 0 },
         };
         assert_eq!(
-            adapter.read_opened(opened),
+            adapter.read_opened(opened, FileReadLimit::LEGACY),
             Err(FileReadAdapterError::IoFailed)
         );
     }

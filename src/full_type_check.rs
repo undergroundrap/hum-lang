@@ -1101,7 +1101,7 @@ fn type_statement(
     // WO30 Item 4: the general call-shape probe runs before the per-builtin
     // shape probes so migrated codes cannot double-fire. A statement the
     // probe rejects never reaches the narrower probes below.
-    if let Some(issue) = call_shape_issue(parsed, task_signatures) {
+    if let Some(issue) = call_shape_issue(statement, parsed, task_signatures) {
         let expected = issue.signature.params.len();
         // WO30 Item 2 (Claude review): `expected` is the type the statement
         // expects, never the callee's return type. The signature already
@@ -1123,20 +1123,27 @@ fn type_statement(
                 "text_split" => Some("text_split_builtin"),
                 "stdout_write" => Some("bounded_output_builtin"),
                 "clock_replay_tick" => Some("runner_replay_builtin"),
-                "files_read_text" => Some("hardened_exact_file_read_builtin"),
+                "files_read_text" | "files_read_text_bounded" => {
+                    Some("hardened_exact_file_read_builtin")
+                }
                 _ => None,
             };
         }
         typed.call_span = Some(issue.call_span);
         typed.caller_span = Some(item.span().clone());
         typed.diagnostic_code = Some(DiagnosticCode::INVALID_CALL_ARITY.as_str());
+        let actual = if issue.has_empty_slot {
+            "an empty argument slot".to_string()
+        } else {
+            issue.actual_args.to_string()
+        };
         typed.help = Some(format!(
             "Call `{}` with exactly {} argument{} ({}); found {}.",
             issue.callee,
             expected,
             if expected == 1 { "" } else { "s" },
             signature_help_text(&issue.callee, &issue.signature),
-            issue.actual_args,
+            actual,
         ));
         attach_builtin_occurrence(
             &mut typed,
@@ -1173,7 +1180,9 @@ fn type_statement(
                     "text_split" => Some("text_split_builtin"),
                     "stdout_write" => Some("bounded_output_builtin"),
                     "clock_replay_tick" => Some("runner_replay_builtin"),
-                    "files_read_text" => Some("hardened_exact_file_read_builtin"),
+                    "files_read_text" | "files_read_text_bounded" => {
+                        Some("hardened_exact_file_read_builtin")
+                    }
                     _ => None,
                 };
             }
@@ -1211,7 +1220,9 @@ fn type_statement(
                 "text_split" => Some("text_split_builtin"),
                 "stdout_write" => Some("bounded_output_builtin"),
                 "clock_replay_tick" => Some("runner_replay_builtin"),
-                "files_read_text" => Some("hardened_exact_file_read_builtin"),
+                "files_read_text" | "files_read_text_bounded" => {
+                    Some("hardened_exact_file_read_builtin")
+                }
                 _ => None,
             };
         }
@@ -1834,6 +1845,10 @@ fn session_z_builtin_return_types() -> BTreeMap<String, TypeFact> {
             type_fact("Text", "hardened_exact_file_read_builtin_v0"),
         ),
         (
+            name_key("files_read_text_bounded"),
+            type_fact("Text", "hardened_exact_file_read_builtin_v0"),
+        ),
+        (
             name_key("text_split"),
             type_fact("List Text", "text_split_builtin_v0"),
         ),
@@ -1924,6 +1939,13 @@ fn builtin_task_signatures() -> BTreeMap<String, TaskSignature> {
             name_key("files_read_text"),
             TaskSignature {
                 params: vec![signature_param("Path", true)],
+                return_type: Some("Text".to_string()),
+            },
+        ),
+        (
+            name_key("files_read_text_bounded"),
+            TaskSignature {
+                params: vec![signature_param("Path", true), signature_param("UInt", true)],
                 return_type: Some("Text".to_string()),
             },
         ),
@@ -2019,6 +2041,7 @@ struct CallShapeIssue {
     is_builtin: bool,
     signature: TaskSignature,
     actual_args: usize,
+    has_empty_slot: bool,
     call_span: Span,
 }
 
@@ -2029,14 +2052,33 @@ struct CallShapeIssue {
 /// the item's `blocked` flag and `type_statement` returns before it runs, so
 /// H0640 cannot stack on H0601.
 fn call_shape_issue(
+    statement: &BodyStatement,
     parsed: &crate::ast::ParsedBodyStatement,
     task_signatures: &BTreeMap<String, TaskSignature>,
 ) -> Option<CallShapeIssue> {
     let builtins = builtin_task_signatures();
+    // The canonical call tree keeps the nonempty argument expressions. Recover
+    // empty slots for this builtin from the original call at the exact span.
+    let empty_bounded_calls = expression_text_for_statement(statement)
+        .filter(|text| text.contains("files_read_text_bounded"))
+        .map(|text| {
+            typed_failure::calls_in_expression(text)
+                .iter()
+                .filter(|call| {
+                    call.callee == "files_read_text_bounded"
+                        && call
+                            .argument_text()
+                            .is_some_and(typed_failure::has_stray_empty_argument)
+                })
+                .filter_map(|call| typed_failure::call_span_in_statement(statement, call))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     fn walk(
         expression: &crate::ast::CanonicalExpression,
         builtins: &BTreeMap<String, TaskSignature>,
         task_signatures: &BTreeMap<String, TaskSignature>,
+        empty_bounded_calls: &[Span],
     ) -> Option<CallShapeIssue> {
         if let crate::ast::CanonicalExpressionKind::Call { callee, arguments } = &expression.kind
             && let crate::ast::CanonicalExpressionKind::Identifier(name) = &callee.kind
@@ -2053,14 +2095,17 @@ fn call_shape_issue(
                         .get(&name_key(name))
                         .map(|signature| (false, signature))
                 });
+            let has_empty_slot = name == "files_read_text_bounded"
+                && empty_bounded_calls.contains(&portable_span(&expression.range.start));
             if let Some((is_builtin, signature)) = resolved
-                && arguments.len() != signature.params.len()
+                && (has_empty_slot || arguments.len() != signature.params.len())
             {
                 return Some(CallShapeIssue {
                     callee: name.clone(),
                     is_builtin,
                     signature: signature.clone(),
                     actual_args: arguments.len(),
+                    has_empty_slot,
                     call_span: expression.range.start.clone(),
                 });
             }
@@ -2068,7 +2113,7 @@ fn call_shape_issue(
         let children = canonical_child_expressions(expression);
         children
             .into_iter()
-            .find_map(|child| walk(child, builtins, task_signatures))
+            .find_map(|child| walk(child, builtins, task_signatures, empty_bounded_calls))
     }
 
     let expressions: Vec<&crate::ast::ParsedExpression> = match &parsed.kind {
@@ -2076,9 +2121,14 @@ fn call_shape_issue(
         crate::ast::ParsedBodyStatementKind::Binding { value, .. } => value.iter().collect(),
         crate::ast::ParsedBodyStatementKind::Other { expressions } => expressions.iter().collect(),
     };
-    expressions
-        .into_iter()
-        .find_map(|expression| walk(&expression.canonical, &builtins, task_signatures))
+    expressions.into_iter().find_map(|expression| {
+        walk(
+            &expression.canonical,
+            &builtins,
+            task_signatures,
+            &empty_bounded_calls,
+        )
+    })
 }
 
 /// The canonical child expressions of a canonical expression, shared by the

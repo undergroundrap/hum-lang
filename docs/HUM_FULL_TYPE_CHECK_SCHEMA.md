@@ -125,14 +125,15 @@ The V0 gate checks only conservative statement contexts:
 - `clock_replay_tick()`: the Session AA runner-replay built-in is typed as
   `Result UInt, ReplayClockError`; explicit propagation sees success type
   `UInt`. H0626 is retired: arity reasons moved to H0640.
-- `files_read_text(path)`: the Session AD hardened file-read builtin is typed
-  as `Result Text, FileReadError`; explicit propagation sees success type
+- `files_read_text(path)` and `files_read_text_bounded(path, max_bytes)`:
+  the hardened file readers are typed as `Result Text, FileReadError`.
+  The bounded form requires a second argument of type `UInt`. Explicit propagation sees success type
   `Text`. H0632 is retired: arity reasons moved to H0640 and argument-type
   reasons moved to H0641.
 - `Path`: Session AB recognizes the reserved annotation only for the one
   structural app start parameter. H0629/H0630 source diagnostics block other
-  declarations and every source construction or use except Session AD's exact
-  `files_read_text(path)` consumption before full type; no other Path
+  declarations and every source construction or use except the direct
+  first-argument consumption by either exact file-read builtin before full type; no other Path
   expression, conversion, return, storage, or call typing is claimed.
 - `block_close` and `loop_header`: accepted as statements with no expression
   type obligation.

@@ -18,8 +18,8 @@ use crate::element_place;
 use crate::field_place;
 use crate::file_read::{
     FileLocalityAdapter, FileLocalityError, FileObjectIdentity, FileReadAdapter,
-    FileReadAdapterError, HostFileLocalityAdapter, HostFileReadAdapter, OpenProgress,
-    bind_walked_to_opened,
+    FileReadAdapterError, FileReadLimit, HostFileLocalityAdapter, HostFileReadAdapter,
+    OpenProgress, bind_walked_to_opened,
 };
 use crate::graph::is_meaningful_line_text;
 use crate::native_path::{LocalityEvidence, ValidatedNativePath, validate_native_path_lexical};
@@ -80,6 +80,7 @@ pub struct AuthorityAuditEvent {
     pub decision_reason: &'static str,
     pub adapter_called: bool,
     pub byte_count: usize,
+    pub requested_byte_limit: Option<i64>,
     pub replay_index: Option<usize>,
     pub replay_tick: Option<i64>,
     pub native_path_identity: Option<OsString>,
@@ -469,6 +470,7 @@ struct FailureValue {
     root: FailureVariant,
     root_origin: Span,
     steps: Vec<FailureStep>,
+    requested_byte_limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,6 +492,7 @@ impl FailureValue {
             root,
             root_origin,
             steps: Vec::new(),
+            requested_byte_limit: None,
         }
     }
 
@@ -555,6 +558,9 @@ impl FailureValue {
             "\n  originated at {}",
             location(&self.root_origin)
         ));
+        if let Some(limit) = self.requested_byte_limit {
+            out.push_str(&format!("\n  requested byte limit: {limit}"));
+        }
         out
     }
 }
@@ -1110,14 +1116,16 @@ fn replay_failure(variant: &str, span: Span) -> FailureValue {
     )
 }
 
-fn file_failure(variant: &str, span: Span) -> FailureValue {
-    FailureValue::root(
+fn file_failure(variant: &str, span: Span, requested_byte_limit: Option<i64>) -> FailureValue {
+    let mut failure = FailureValue::root(
         FailureVariant {
             root: "FileReadError".to_string(),
             variant: variant.to_string(),
         },
         span,
-    )
+    );
+    failure.requested_byte_limit = requested_byte_limit;
+    failure
 }
 
 fn text_split_failure(variant: &str, span: Span) -> FailureValue {
@@ -1184,6 +1192,7 @@ fn output_audit_event(
         decision_reason: decision.reason(),
         adapter_called,
         byte_count,
+        requested_byte_limit: None,
         replay_index: None,
         replay_tick: None,
         native_path_identity: None,
@@ -1240,6 +1249,7 @@ fn replay_audit_event(
         decision_reason: decision.reason(),
         adapter_called,
         byte_count: 0,
+        requested_byte_limit: None,
         replay_index: Some(replay_index),
         replay_tick,
         native_path_identity: None,
@@ -1273,6 +1283,7 @@ fn file_audit_event(
     locality_status: &'static str,
     result: &'static str,
     locality: LocalityBundle,
+    requested_byte_limit: Option<i64>,
 ) -> AuthorityAuditEvent {
     AuthorityAuditEvent {
         event_id,
@@ -1299,6 +1310,7 @@ fn file_audit_event(
         decision_reason: decision.reason(),
         adapter_called,
         byte_count,
+        requested_byte_limit,
         replay_index: None,
         replay_tick: None,
         native_path_identity: Some(native_path_identity),
@@ -2959,8 +2971,8 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             if callee == "clock_replay_tick" {
                 return self.eval_clock_replay_tick(args, span, task_name);
             }
-            if callee == "files_read_text" {
-                return self.eval_files_read_text(args, env, span, task_name);
+            if matches!(callee, "files_read_text" | "files_read_text_bounded") {
+                return self.eval_files_read_text(callee, args, env, span, task_name);
             }
             if callee == "text_split" {
                 return self.eval_text_split(args, env, span, task_name);
@@ -3250,13 +3262,22 @@ impl<'program, 'output> Interpreter<'program, 'output> {
 
     fn eval_files_read_text(
         &self,
+        callee: &str,
         args: &str,
         env: &mut Env,
         statement_span: &Span,
         task_name: &str,
     ) -> Result<Evaluated, String> {
-        let raw_args = crate::typed_failure::split_call_arguments(args);
-        if raw_args.len() != 1 {
+        let bounded = callee == "files_read_text_bounded";
+        let raw_args = if bounded {
+            crate::typed_failure::split_call_argument_segments(args)
+        } else {
+            crate::typed_failure::split_call_arguments(args)
+        };
+        if bounded && (raw_args.len() != 2 || raw_args.iter().any(|argument| argument.is_empty())) {
+            return Err("files_read_text_bounded expects exactly a Path and a UInt".to_string());
+        }
+        if !bounded && raw_args.len() != 1 {
             return Err(format!(
                 "files_read_text expects exactly 1 Path argument, got {}",
                 raw_args.len()
@@ -3268,7 +3289,19 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             Evaluated::ContractViolation => return Ok(Evaluated::ContractViolation),
         };
         let Value::Path(path) = value else {
-            return Err("files_read_text expects an opaque Path argument".to_string());
+            return Err(format!("{callee} expects an opaque Path argument"));
+        };
+        let requested_limit = if let Some(argument) = raw_args.get(1) {
+            match self.eval_expr(argument, env, statement_span, task_name)? {
+                Evaluated::Value(Value::Int(value)) => Some(value),
+                Evaluated::Value(_) => {
+                    return Err("files_read_text_bounded expects a UInt byte limit".to_string());
+                }
+                Evaluated::Failure(value) => return Ok(Evaluated::Failure(value)),
+                Evaluated::ContractViolation => return Ok(Evaluated::ContractViolation),
+            }
+        } else {
+            None
         };
 
         let policy = self.next_file_policy(task_name, statement_span)?;
@@ -3296,8 +3329,13 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 "denied_before_candidate_access_v0",
                 LocalityBundle::none(),
+                requested_limit,
             );
-            return Ok(Evaluated::Failure(file_failure("denied", policy.call_span)));
+            return Ok(Evaluated::Failure(file_failure(
+                "denied",
+                policy.call_span,
+                requested_limit,
+            )));
         }
         if !grant_matches {
             self.record_file_exercise(
@@ -3310,10 +3348,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 "outside_exact_native_grant_before_candidate_access_v0",
                 LocalityBundle::none(),
+                requested_limit,
             );
             return Ok(Evaluated::Failure(file_failure(
                 "outside_grant",
                 policy.call_span,
+                requested_limit,
             )));
         }
 
@@ -3340,8 +3380,13 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     0,
                     reason,
                     LocalityBundle::none(),
+                    requested_limit,
                 );
-                return Ok(Evaluated::Failure(file_failure(variant, policy.call_span)));
+                return Ok(Evaluated::Failure(file_failure(
+                    variant,
+                    policy.call_span,
+                    requested_limit,
+                )));
             }
         };
 
@@ -3395,12 +3440,42 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 revalidated.locality_gate_reason(),
                 refusal,
+                requested_limit,
             );
             return Ok(Evaluated::Failure(file_failure(
                 "unavailable",
                 policy.call_span,
+                requested_limit,
             )));
         };
+
+        let limit =
+            match requested_limit.map_or(Ok(FileReadLimit::LEGACY), FileReadLimit::requested) {
+                Ok(limit) => limit,
+                Err(error) => {
+                    let mut locality = self.locality_bundle_base(classification, &revalidated);
+                    locality.evidence_lines.push(
+                        "candidate open skipped: requested byte limit out of range".to_string(),
+                    );
+                    self.record_file_exercise(
+                        &request_id,
+                        &policy,
+                        decision,
+                        &revalidated,
+                        true,
+                        false,
+                        0,
+                        error.result_reason(),
+                        locality,
+                        requested_limit,
+                    );
+                    return Ok(Evaluated::Failure(file_failure(
+                        error.variant(),
+                        policy.call_span,
+                        requested_limit,
+                    )));
+                }
+            };
 
         // Step 4: open (component walk + handle checks), NO payload read.
         let opened = match self
@@ -3463,10 +3538,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     0,
                     failure.error.result_reason(),
                     bundle,
+                    requested_limit,
                 );
                 return Ok(Evaluated::Failure(file_failure(
                     failure.error.variant(),
                     policy.call_span,
+                    requested_limit,
                 )));
             }
         };
@@ -3513,10 +3590,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 "walked_opened_identity_mismatch_before_read_v0",
                 bundle,
+                requested_limit,
             );
             return Ok(Evaluated::Failure(file_failure(
                 error.variant(),
                 policy.call_span,
+                requested_limit,
             )));
         }
 
@@ -3563,10 +3642,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 "observed_backing_identity_mismatch_before_read_v0",
                 bundle,
+                requested_limit,
             );
             return Ok(Evaluated::Failure(file_failure(
                 error.variant(),
                 policy.call_span,
+                requested_limit,
             )));
         }
 
@@ -3608,15 +3689,17 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 0,
                 "proof_evidence_identity_mismatch_before_read_v0",
                 bundle,
+                requested_limit,
             );
             return Ok(Evaluated::Failure(file_failure(
                 error.variant(),
                 policy.call_span,
+                requested_limit,
             )));
         }
 
         // Step 7: the bounded read, on the bound handle.
-        let text = match self.file_adapter.borrow_mut().read_opened(opened) {
+        let text = match self.file_adapter.borrow_mut().read_opened(opened, limit) {
             Ok(text) => text,
             Err(error) => {
                 let bundle = self.classified_bundle(
@@ -3649,10 +3732,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     0,
                     error.result_reason(),
                     bundle,
+                    requested_limit,
                 );
                 return Ok(Evaluated::Failure(file_failure(
                     error.variant(),
                     policy.call_span,
+                    requested_limit,
                 )));
             }
         };
@@ -3687,6 +3772,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             text.len(),
             "exact_utf8_read_succeeded_v0",
             bundle,
+            requested_limit,
         );
         Ok(Evaluated::Value(Value::Text(text)))
     }
@@ -4224,6 +4310,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             path.locality(),
             "decision_recorded_v0",
             locality,
+            None,
         ));
         request_id
     }
@@ -4240,6 +4327,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         byte_count: usize,
         result: &'static str,
         locality: LocalityBundle,
+        requested_byte_limit: Option<i64>,
     ) {
         let mut events = self.authority_events.borrow_mut();
         let event_sequence = events.len() + 1;
@@ -4259,6 +4347,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             path.locality(),
             result,
             locality,
+            requested_byte_limit,
         ));
     }
 
@@ -5799,7 +5888,6 @@ pub(crate) mod tests {
         DiagnosticCode, DiagnosticInvariantError, DiagnosticOccurrenceCollector,
         DiagnosticOccurrenceSet, Severity,
     };
-    use crate::file_read::FileReadAdapterError;
     #[cfg(any(windows, unix))]
     use crate::file_read::{FileLocalityAdapter, FileLocalityError, FileReadAdapter};
     #[cfg(unix)]
@@ -5808,6 +5896,7 @@ pub(crate) mod tests {
     };
     #[cfg(windows)]
     use crate::file_read::{FileObjectIdentity, OpenedCheckedFile};
+    use crate::file_read::{FileReadAdapterError, FileReadLimit};
     #[cfg(any(windows, unix))]
     use crate::file_read::{OpenCheckedFailure, OpenProgress};
     #[cfg(any(windows, unix))]
@@ -6612,6 +6701,7 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         fn read_opened(
             &mut self,
             _opened: crate::file_read::OpenedCheckedFile,
+            _limit: FileReadLimit,
         ) -> Result<String, FileReadAdapterError> {
             self.calls += 1;
             Err(FileReadAdapterError::IoFailed)
@@ -6808,6 +6898,7 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         fn read_opened(
             &mut self,
             _opened: OpenedCheckedFile,
+            _limit: FileReadLimit,
         ) -> Result<String, FileReadAdapterError> {
             self.read_calls += 1;
             self.read_result.clone()
@@ -7518,6 +7609,7 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         fn read_opened(
             &mut self,
             _opened: OpenedCheckedFile,
+            _limit: FileReadLimit,
         ) -> Result<String, FileReadAdapterError> {
             self.read_calls += 1;
             Ok(self.text.clone())

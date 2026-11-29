@@ -311,7 +311,7 @@ fn check_task_signature(
             .with_related_span("runner-owned Path parameter", parameter.span.clone())
             .with_related_span("structural app start task", task.span.clone())
             .with_help(
-                "Pass the runner-owned Path only as the sole argument to `files_read_text`; do not display, compare, store, return, pass elsewhere, inspect, or transform it.",
+                "Pass the runner-owned Path directly to `files_read_text` or as the first argument to `files_read_text_bounded`; do not display, compare, store, return, pass elsewhere, inspect, or transform it.",
             ),
         );
     }
@@ -323,18 +323,26 @@ fn is_exact_file_read_consumption(statement: &core_body::BodyStatement, paramete
     };
     let Some(call) = typed_failure::calls_in_expression(expression)
         .into_iter()
-        .find(|call| call.callee == "files_read_text")
+        .find(|call| {
+            matches!(
+                call.callee.as_str(),
+                "files_read_text" | "files_read_text_bounded"
+            )
+        })
     else {
         return false;
     };
-    let Some(arguments) = call
-        .source
-        .strip_prefix("files_read_text(")
-        .and_then(|source| source.strip_suffix(')'))
-    else {
-        return false;
+    let direct_path_argument = if call.callee == "files_read_text_bounded" {
+        call.argument_text().is_some_and(|arguments| {
+            typed_failure::split_call_argument_segments(arguments).first() == Some(&parameter)
+        })
+    } else {
+        call.source
+            .strip_prefix("files_read_text(")
+            .and_then(|arguments| arguments.strip_suffix(')'))
+            .is_some_and(|arguments| arguments.trim() == parameter)
     };
-    arguments.trim() == parameter && identifier_occurrences(&statement.text, parameter) == 1
+    direct_path_argument && identifier_occurrences(&statement.text, parameter) == 1
 }
 
 fn identifier_occurrences(text: &str, expected: &str) -> usize {

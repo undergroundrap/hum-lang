@@ -360,6 +360,260 @@ fn run_with_trust(program: &Path, fixture: &str, json: bool) -> std::process::Ou
     run_hum_run(&args, program, None)
 }
 
+#[test]
+fn bounded_file_read_uses_existing_source_and_call_checks() {
+    let source = include_str!("../examples/probes/exact_file_read.hum");
+    for (name, call, code) in [
+        ("accepted", "files_read_text_bounded(input, 4)", None),
+        ("arity", "files_read_text_bounded(input)", Some("H0640")),
+        (
+            "empty_middle_slot",
+            "files_read_text_bounded(input,,4)",
+            Some("H0640"),
+        ),
+        (
+            "empty_trailing_slot",
+            "files_read_text_bounded(input,4,)",
+            Some("H0640"),
+        ),
+        (
+            "empty_first_slot",
+            "files_read_text_bounded(,input,4)",
+            Some("H0630"),
+        ),
+        (
+            "path_in_limit_slot",
+            "files_read_text_bounded(4,input)",
+            Some("H0630"),
+        ),
+        (
+            "limit_type",
+            "files_read_text_bounded(input, \"4\")",
+            Some("H0641"),
+        ),
+        (
+            "negative",
+            "files_read_text_bounded(input, -1)",
+            Some("H0642"),
+        ),
+        (
+            "path_escape",
+            "files_read_text_bounded(input, input)",
+            Some("H0630"),
+        ),
+        (
+            "missing_authority",
+            "files_read_text_bounded(input, 4)",
+            Some("H0631"),
+        ),
+        (
+            "reserved_name",
+            "files_read_text_bounded(input, 4)",
+            Some("H0633"),
+        ),
+    ] {
+        let mut probe = source.replace("files_read_text(input)", call);
+        if name == "missing_authority" {
+            probe = probe.replace("      files.read\n", "");
+        }
+        if name == "reserved_name" {
+            probe.push_str("\ntask files_read_text_bounded -> Unit {\n  does:\n    return\n}\n");
+        }
+        let (_directory, program) = write_program(&format!("bounded_check_{name}"), &probe);
+        let output = Command::new(hum_binary())
+            .args(["check", "--format", "json"])
+            .arg(&program)
+            .output()
+            .expect("check bounded read");
+        let report = String::from_utf8(output.stdout).expect("UTF-8 check report");
+        assert!(report.contains("\"schema\": \"hum.check.v0\""), "{report}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(code.is_some())),
+            "{name}: {report}"
+        );
+        if let Some(code) = code {
+            let diagnostic = format!("\"code\": \"{code}\"");
+            assert!(report.contains(&diagnostic), "{name}: {report}");
+        }
+        if matches!(name, "empty_middle_slot" | "empty_trailing_slot") {
+            assert_eq!(report.matches("\"code\": \"H0640\"").count(), 1, "{report}");
+            assert!(!report.contains("\"code\": \"H0630\""), "{report}");
+            assert!(report.contains("found an empty argument slot"), "{report}");
+            let rejected = run_with_trust(&program, &fixture_path(), false);
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert_eq!(rejected.status.code(), Some(1), "{stderr}");
+            assert!(rejected.stdout.is_empty(), "{stderr}");
+            assert!(stderr.contains("H0640"), "{stderr}");
+            assert!(!stderr.contains("runtime trap"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn bounded_file_read_keeps_denial_ahead_of_candidate_access() {
+    let probe = include_str!("../examples/probes/exact_file_read.hum").replace(
+        "files_read_text(input)",
+        "files_read_text_bounded(input, 4)",
+    );
+    let (_directory, program) = write_program("bounded_read_denied", &probe);
+    let fixture = fixture_path();
+    let args = [
+        "--allow".to_string(),
+        "stdout.write".to_string(),
+        "--args".to_string(),
+        fixture,
+    ];
+    let output = run_hum_run(&args, &program, None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.trim() == "caused by: FileReadError.denied"),
+        "{stderr}"
+    );
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn bounded_file_read_cli_distinguishes_size_and_bad_limits() {
+    let source = include_str!("../examples/probes/exact_file_read.hum");
+    let probe = source.replace(
+        "let text = try files_read_text(input)",
+        "let requested: UInt = 4\n      let text = try files_read_text_bounded(input, requested)",
+    );
+    let (directory, program) = write_program("bounded_read", &probe);
+    let input = directory.join("input.txt");
+    let path = input.to_str().expect("UTF-8 fixture path");
+
+    for bytes in [b"abc".as_slice(), b"abcd"] {
+        std::fs::write(&input, bytes).expect("write in-limit fixture");
+        let output = run_with_trust(&program, path, false);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, bytes);
+    }
+    std::fs::write(&input, b"abcde").expect("write oversized fixture");
+    let invalid = source.replace(
+        "files_read_text(input)",
+        "files_read_text_bounded(input, 1048576)",
+    );
+    let (_bad_directory, bad_limit) = write_program("bounded_read_bad_limit", &invalid);
+    for (program, reason, expected_limit) in [
+        (&program, "too_large", 4),
+        (&bad_limit, "limit_out_of_range", 1048576),
+    ] {
+        let output = run_with_trust(program, path, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let cause = format!("caused by: FileReadError.{reason}");
+        let context = format!("  requested byte limit: {expected_limit}");
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.lines().any(|line| line.trim() == cause), "{stderr}");
+        assert!(stderr.lines().any(|line| line == context), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains("originated at") && line.ends_with(":22")),
+            "{stderr}"
+        );
+    }
+    let json = run_with_trust(&program, path, true);
+    assert_eq!(json.status.code(), Some(1));
+    let envelope = String::from_utf8(json.stdout).expect("UTF-8 run envelope");
+    let event = files_read_exercise_event(&envelope);
+    assert_eq!(
+        event_string_field(event, "result"),
+        "requested_byte_limit_exceeded_v0"
+    );
+    assert!(event.contains("\"requested_byte_limit\":4,"), "{event}");
+    assert!(event.contains("\"byte_count\":0,"), "{event}");
+    assert!(event.contains("\"adapter_called\":true,"), "{event}");
+    assert!(envelope_program_output_bytes(&envelope).is_empty());
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn bounded_file_read_range_keeps_locality_and_grant_precedence() {
+    let probe = include_str!("../examples/probes/exact_file_read.hum").replace(
+        "files_read_text(input)",
+        "files_read_text_bounded(input, 1048576)",
+    );
+    let (directory, program) = write_program("bounded_range_locality", &probe);
+    let input = directory.join("input.txt");
+    let other = directory.join("other.txt");
+    std::fs::write(&input, b"input").expect("write input fixture");
+    std::fs::write(&other, b"other").expect("write other fixture");
+    let path = input.to_str().expect("UTF-8 fixture path");
+    let other = other.to_str().expect("UTF-8 grant path");
+
+    let exact = run_with_trust(&program, path, true);
+    let no_trust = probe_no_trust(&program, path, true);
+    let wrong_grant = run_hum_run(
+        &[
+            "--format".to_owned(),
+            "json".to_owned(),
+            format!("--allow=files.read={other}"),
+            "--trust-locality".to_owned(),
+            format!("files.read={other}"),
+            "--args".to_owned(),
+            path.to_owned(),
+        ],
+        &program,
+        None,
+    );
+    let locality_refusal = if cfg!(unix) {
+        "p1_locality_unproven_on_this_platform_v0"
+    } else {
+        "windows_locality_unproven_grant_first_v0"
+    };
+    for (output, result) in [
+        (exact, "requested_byte_limit_out_of_range_v0"),
+        (no_trust, locality_refusal),
+        (
+            wrong_grant,
+            "outside_exact_native_grant_before_candidate_access_v0",
+        ),
+    ] {
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope = String::from_utf8(output.stdout).expect("UTF-8 run envelope");
+        let event = files_read_exercise_event(&envelope);
+        assert_eq!(event_string_field(event, "result"), result);
+        assert!(envelope_program_output_bytes(&envelope).is_empty());
+        assert!(
+            event.contains("\"requested_byte_limit\":1048576,"),
+            "{event}"
+        );
+        assert!(event.contains("\"byte_count\":0,"), "{event}");
+        assert!(event.contains("\"adapter_called\":false,"), "{event}");
+        assert!(event.contains("\"bound_file_identity\":null"), "{event}");
+        if result == "requested_byte_limit_out_of_range_v0" {
+            assert_eq!(
+                event_string_field(event, "locality_classification"),
+                "external-trust"
+            );
+            assert_eq!(event_string_field(event, "trust_attested_path"), path);
+            assert!(event.contains("candidate open skipped"), "{event}");
+        } else {
+            assert!(
+                event.contains("\"locality_classification\":null,"),
+                "{event}"
+            );
+        }
+    }
+}
+
 /// Decode a JSON string body (the text after the opening quote), returning
 /// the decoded value and the byte index of the closing quote within
 /// `quoted`.

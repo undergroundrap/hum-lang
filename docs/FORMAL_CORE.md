@@ -375,21 +375,35 @@ whole-program determinism claim.
 Session AB adds no Core file operation or effect. The reserved `Path` type is
 an inert runner-to-app-entry identity only. Its accepted Windows lexical status
 begins as `locality_unclassified`, as does the separately parsed exact
-`files.read=<path>` grant payload. Session AC may narrow that internal status
-to threat-scoped `fixed_local_v0` only through the isolated stable
-drive/mapping, dependency, extent, and physical-disk evidence chain, without
-adding a Core file operation or effect. Source construction/use is blocked
-before Core, and no candidate metadata, canonicalization, candidate open,
-content read, or non-Windows foreign operation occurs.
+`files.read=<path>` grant payload. Session AC defined the criteria for
+threat-scoped `fixed_local_v0` using an isolated Windows drive/mapping,
+dependency, extent, and physical-disk evidence chain. Source construction and
+use outside the Path boundary are blocked before Core. The lexical argument
+and grant checks perform no candidate I/O.
 
 Session AD implements the exact Core `file` operation behind
-`files_read_text(Path) -> Result Text, FileReadError`. The accepted row carries
-the complete finite source-policy route and mapping status
+`files_read_text(Path) -> Result Text, FileReadError` and
+`files_read_text_bounded(Path, UInt) -> Result Text, FileReadError`. The
+accepted row carries the complete finite source-policy route and mapping status
 `implemented_hardened_exact_file_read_v0_reserved_os.filesystem`. Runtime
 authority remains the task/caller/app declaration intersection with one exact
-native grant minus deny. Lexical and `fixed_local_v0` evidence precede the
-single read-only candidate open; the result is bounded to 1 MiB and strict
-UTF-8. This adds no general Path value, directory effect, file mutation,
+native grant subject to deny. After exact grant matching, lexical revalidation
+and locality observation precede the attestation and requested-limit
+decisions. Linux locality observation can query candidate metadata. The gate
+allows `fixed_local_v0` proof if supplied. Current classifiers do not supply
+that proof, so a matching exact-path attestation admits the read as
+`external-trust`.
+
+Refusals at the grant, locality, and requested-limit gates stop before the
+adapter's component walk and content open and before the runner's identity
+bind. After the gates pass, the runner binds the opened read-only handle to
+the walked file identity, then checks the opened file's backing-device
+identity against the locality observations. Under `external-trust`, missing
+observations from the locality classifier do not by themselves block a read.
+Contradictory backing-device evidence causes refusal before any content
+bytes are read. Reads are bounded to 1 MiB and decoded as strict UTF-8. The
+bounded form applies the lower limit to bytes from that handle before
+decoding. This adds no general Path value, directory effect, file mutation,
 portable filesystem semantics, target availability, or sandbox proof.
 
 ## Failure

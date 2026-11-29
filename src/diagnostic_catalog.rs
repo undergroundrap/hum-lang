@@ -3634,12 +3634,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         code: DiagnosticCode::PATH_SOURCE_CONSTRUCTION,
         default_severity: Severity::Error,
         explanation: "Hum source attempts to construct, pass, inspect, store, return, compare, or otherwise use the runner-owned opaque Path value outside the exact hardened file-read consumption.",
-        repair: "Provide Path only through structural app entry and pass it only as the sole argument to `files_read_text`; keep every other Path operation absent.",
+        repair: "Provide Path only through structural app entry and pass it directly as the Path argument of `files_read_text` or `files_read_text_bounded`.",
     },
     DiagnosticInfo {
         code: DiagnosticCode::FILE_CAPABILITY_UNDECLARED,
         default_severity: Severity::Error,
-        explanation: "A `files_read_text` call is executable only when its task, every caller, and the containing app declare exact `files.read` source authority.",
+        explanation: "A `files_read_text` or `files_read_text_bounded` call is executable only when its task, every caller, and the containing app declare exact `files.read` source authority.",
         repair: "Add exact `files.read` to the blamed task and app `uses:` sections, preserving caller closure, or remove the file call; source declaration does not grant operator consent.",
     },
     DiagnosticInfo {
@@ -3651,8 +3651,8 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
     DiagnosticInfo {
         code: DiagnosticCode::RESERVED_FILE_READ_BUILTIN_NAME,
         default_severity: Severity::Error,
-        explanation: "A user task redeclares the exact `files_read_text` name reserved for Hum's hardened exact-file reader, which would split callable identity across stages.",
-        repair: "Rename the user task and keep `files_read_text` reserved for `files_read_text(path: Path) -> Result Text, FileReadError`.",
+        explanation: "A user task redeclares `files_read_text` or `files_read_text_bounded`, a reserved hardened exact-file reader name.",
+        repair: "Rename the user task so the reserved builtin keeps its identity across checking and execution.",
     },
     DiagnosticInfo {
         code: DiagnosticCode::UNCHECKED_PROSE_CONTRACT,
@@ -3861,7 +3861,7 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
     DiagnosticInfo {
         code: DiagnosticCode::INVALID_CALL_ARITY,
         default_severity: Severity::Error,
-        explanation: "A call passes the wrong number of arguments for the callee's declared signature. The seven builtins (`uint_to_text`, `int_to_text`, `text_split`, `list_len`, `stdout_write`, `clock_replay_tick`, `files_read_text`) and user tasks are checked identically against their signatures.",
+        explanation: "A call passes the wrong number of arguments for the callee's declared signature. The eight builtins (`uint_to_text`, `int_to_text`, `text_split`, `list_len`, `stdout_write`, `clock_replay_tick`, `files_read_text`, `files_read_text_bounded`) and user tasks are checked identically against their signatures.",
         repair: "Pass exactly the declared number of arguments; the diagnostic names the expected signature.",
     },
     DiagnosticInfo {
@@ -3879,13 +3879,13 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
     DiagnosticInfo {
         code: DiagnosticCode::INVALID_CALL_ARGUMENT_TYPE,
         default_severity: Severity::Error,
-        explanation: "A call argument's statically known type does not match the callee's declared parameter type. The seven builtins (`uint_to_text`, `int_to_text`, `text_split`, `list_len`, `stdout_write`, `clock_replay_tick`, `files_read_text`) and user tasks are checked identically against their signatures; a non-negative integer literal is compatible with both `Int` and `UInt` parameters. A negative integer literal in a `UInt` position is H0642, never H0641.",
+        explanation: "A call argument's statically known type does not match the callee's declared parameter type. The eight builtins (`uint_to_text`, `int_to_text`, `text_split`, `list_len`, `stdout_write`, `clock_replay_tick`, `files_read_text`, `files_read_text_bounded`) and user tasks are checked identically against their signatures; a non-negative integer literal is compatible with both `Int` and `UInt` parameters. A negative integer literal in a `UInt` position is H0642, never H0641.",
         repair: "Pass an argument of the declared parameter type; the diagnostic names the expected signature and the offending argument.",
     },
     DiagnosticInfo {
         code: DiagnosticCode::NEGATIVE_UINT_LITERAL,
         default_severity: Severity::Error,
-        explanation: "A statically known negative integer literal reaches a `UInt` parameter (of a user task or one of the seven builtins), a `UInt`-annotated `let`/`change` binding, or a `set` target whose existing type fact is exactly `UInt` (a local, a `List UInt` element, or a record `UInt` field). Only literals seen through `Group` nodes are decidable. Assignment itself has no universal `UInt` sign trap: `set` performs no sign check at runtime. The guarded consumers are specific — external-entry `UInt` argument parsing rejects negative input, and `uint_to_text` traps on negative values — while variables, arithmetic such as `0 - 5`, and calls keep their existing behavior.",
+        explanation: "A statically known negative integer literal reaches a `UInt` parameter, a `UInt`-annotated `let`/`change` binding, or a `set` target whose existing type fact is exactly `UInt` (a local, a `List UInt` element, or a record `UInt` field). Only literals seen through `Group` nodes are decidable. Assignment itself has no universal `UInt` sign trap: `set` performs no sign check at runtime. External-entry `UInt` argument parsing rejects negative input, `uint_to_text` traps on negative values, and `files_read_text_bounded` reports `FileReadError.limit_out_of_range` for a negative byte limit that reaches runtime.",
         repair: "Replace the negative literal with a non-negative value, or change the parameter, binding, or target place type to `Int`.",
     },
     DiagnosticInfo {

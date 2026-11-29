@@ -1750,7 +1750,8 @@ fn json_optional_string_array(values: &Option<Vec<String>>) -> String {
     }
 }
 
-/// Projects every `AuthorityAuditEvent` field keyed by field name.
+/// Projects `AuthorityAuditEvent` fields keyed by name. The byte limit is
+/// present only on exercises of the bounded file reader.
 ///
 /// WO29 Slice A integration note (Leaf B): the seven locality/trust fields
 /// come from Leaf C (landed in this worktree). Observed types, verified
@@ -1820,6 +1821,9 @@ fn json_authority_audit_event(event: &run::AuthorityAuditEvent) -> String {
     field("decision_reason", json_string(event.decision_reason));
     field("adapter_called", event.adapter_called.to_string());
     field("byte_count", event.byte_count.to_string());
+    if let Some(limit) = event.requested_byte_limit {
+        field("requested_byte_limit", limit.to_string());
+    }
     field(
         "replay_index",
         event
@@ -4394,7 +4398,7 @@ mod tests {
 
     use crate::file_read::{
         FileLocalityAdapter, FileLocalityError, FileReadAdapter, FileReadAdapterError,
-        OpenCheckedFailure, OpenProgress, OpenedCheckedFile,
+        FileReadLimit, OpenCheckedFailure, OpenProgress, OpenedCheckedFile,
     };
     use crate::native_path::ValidatedNativePath;
 
@@ -4599,6 +4603,7 @@ mod tests {
         fn read_opened(
             &mut self,
             _opened: OpenedCheckedFile,
+            _limit: FileReadLimit,
         ) -> Result<String, FileReadAdapterError> {
             self.calls += 1;
             Err(FileReadAdapterError::IoFailed)
