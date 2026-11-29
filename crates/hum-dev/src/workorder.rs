@@ -99,6 +99,15 @@ pub fn project_status(
 }
 
 #[cfg(test)]
+pub(crate) fn active_workorder_sample() -> Vec<u8> {
+    let template = include_str!("../../../fixtures/workorder/active_workorder_sample.md");
+    let (heading, status) = template
+        .split_once("\nStatus:")
+        .expect("Work Order fixture must have a status header");
+    format!("{heading}\n{ACTIVE_MARKER}Status:{status}").into_bytes()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -181,14 +190,19 @@ mod tests {
 
     #[test]
     fn real_active_workorder_projects_only_authenticated_mutable_regions() {
-        let base = include_bytes!("../../../fixtures/workorder/active_workorder_sample.md");
-        let text = std::str::from_utf8(base).unwrap();
+        let base = active_workorder_sample();
+        let text = std::str::from_utf8(&base).unwrap();
+        assert_eq!(
+            digest_hex(&base),
+            "6a102afe938972c2453e6957cf70d52f86644f4b4374414df9cb706a82e69ac0"
+        );
+        assert_eq!(text.split_inclusive('\n').nth(3), Some(ACTIVE_MARKER));
         assert_eq!(text.matches(ACTIVE_MARKER).count(), 1);
         assert!(!text.contains("<!-- workorder-active: v1 -->"));
-        let before = immutable_projection(base).unwrap();
+        let before = immutable_projection(&base).unwrap();
         let projected = project_status(
-            base,
-            &digest_hex(base),
+            &base,
+            &digest_hex(&base),
             " AUTHENTICATED PROJECTION TEST\n",
             "\nreview only\n",
         )
