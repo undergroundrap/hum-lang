@@ -1,7 +1,7 @@
 # Hum Work Order 29: decision 0029 implementation — per-platform locality observation and the operator grant
 
 Date: 2026-09-25
-Status: CLOSED 2026-11-19. Superseded by [WO31 Item A](../active/WORKORDER_31.md).
+Status: CLOSED 2026-11-19. Superseded by [WO31 Item A](WORKORDER_31.md).
 Originally issued 2026-09-27, succeeding [WO30](WORKORDER_30.md).
 Decision: 0029 (accepted 2026-09-24, Option D: trusted-local file reads; amended 2026-09-27 — grant-first admission, decision record §14)
 

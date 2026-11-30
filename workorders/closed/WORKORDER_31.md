@@ -1,7 +1,6 @@
 # Hum Work Order 31: declaration-time lexical-scope restoration
 
 Date: 2026-11-19
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A only (Session AH), issued 2026-11-19.
 Predecessor: [WO29, closed](../closed/WORKORDER_29.md).
 
