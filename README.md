@@ -467,7 +467,8 @@ Current CLI:
 
 - `hum check <file-or-dir>...`: parse Hum and run Milestone 0 intent checks
 - `hum check --format json <file-or-dir>...`: emit `hum.check.v0` diagnostics JSON for editors, CI, and agents
-- `hum run [--allow <exact-capability>] [--deny <exact-capability>] [--replay-tick <UInt>] <file> [--entry <task>] [--args ...]`: run one structural app root with default-deny bounded output, runner-provided replay input, and on Windows at most one opaque native Path start argument plus one exact threat-scoped UTF-8 file read; exact deny overrides allow, direct entry stays pure, typed failures use exit 1, and invocation/runtime traps use exit 2
+- `hum run [--format human|json|json-failure-evidence] [--allow <exact-capability>] [--deny <exact-capability>] [--replay-tick <UInt>] <file> [--entry <task>] [--args ...]`: run one structural app root with default-deny bounded output, runner-provided replay input, and on Windows at most one opaque native Path start argument plus one exact threat-scoped UTF-8 file read; exact deny overrides allow, direct entry stays pure, typed failures use exit 1, and invocation/runtime traps use exit 2
+- `hum run --format json-failure-evidence <file>` opts in to structured application failure evidence. Plain `--format json` keeps its existing output. See [Run JSON failure evidence](docs/LANGUAGE_REFERENCE.md#run-json-failure-evidence) for how to read the chain and its links.
 - `examples/probes/bounded_stdout.hum`: prove exact no-newline UTF-8 output plus W-style causal wrapping of `OutputError`
 - `examples/probes/runner_replay_clock.hum`: prove ordered replay-tick consumption, literal output selection, and W-style `ReplayClockError` exhaustion without host-clock access
 - `examples/probes/opaque_native_path.hum`: prove one lossless runner-owned Path reaches structural app entry and selects only fixed output without display, candidate metadata, candidate open, or file reads

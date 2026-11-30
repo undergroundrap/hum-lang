@@ -362,7 +362,10 @@ fn run() -> Result<ExitCode, String> {
         });
     }
     if options.command == "run" {
-        if options.run_format == RunFormat::Json {
+        if matches!(
+            options.run_format,
+            RunFormat::Json | RunFormat::JsonFailureEvidence
+        ) {
             return execute_run_command_json(&options, loaded);
         }
         let mut output_adapter = run::StdoutOutputAdapter;
@@ -414,11 +417,13 @@ fn run() -> Result<ExitCode, String> {
                     return match result {
                         Ok(_) => run::RunReport {
                             outcome: run::RunOutcome::AppSuccess,
+                            app_failure: None,
                             diagnostics: Vec::new(),
                             authority_events: Vec::new(),
                         },
                         Err(message) => run::RunReport {
                             outcome: run::RunOutcome::NativeFailure(message),
+                            app_failure: None,
                             diagnostics: Vec::new(),
                             authority_events: Vec::new(),
                         },
@@ -1575,7 +1580,7 @@ fn execute_run_command_json(
     options: &CliOptions,
     loaded: LoadedProgram,
 ) -> Result<ExitCode, String> {
-    let mut captured: Option<Vec<u8>> = None;
+    let mut captured = None;
     let execution = execute_run_command(
         loaded,
         options.run_native,
@@ -1601,7 +1606,15 @@ fn execute_run_command_json(
                 native_layout,
                 native_feature,
             );
-            captured = Some(bytes);
+            let failure = if options.run_format == RunFormat::JsonFailureEvidence {
+                report
+                    .app_failure
+                    .as_ref()
+                    .and_then(|failure| json_run_failure(program, failure))
+            } else {
+                None
+            };
+            captured = Some((bytes, failure));
             report
         },
     )?;
@@ -1618,18 +1631,18 @@ fn execute_run_command_json(
     match disposition {
         RunCommandDisposition::ComposedDiagnostics { exit_code } => {
             print_diagnostics(&diagnostics);
-            emit_run_json_envelope("not_executed", exit_code, &[], &[])
+            emit_run_json_envelope("not_executed", exit_code, &[], &[], None)
         }
         RunCommandDisposition::SelectedDiagnostics {
             diagnostics: selected,
             exit_code,
         } => {
             print_diagnostics(&selected);
-            emit_run_json_envelope("not_executed", exit_code, &[], &[])
+            emit_run_json_envelope("not_executed", exit_code, &[], &[], None)
         }
         RunCommandDisposition::Text { text, exit_code } => {
             eprint!("{text}");
-            emit_run_json_envelope("not_executed", exit_code, &[], &[])
+            emit_run_json_envelope("not_executed", exit_code, &[], &[], None)
         }
         RunCommandDisposition::Executed(report) => {
             print_diagnostics(&report.diagnostics);
@@ -1639,14 +1652,20 @@ fn execute_run_command_json(
             // carries only the envelope.
             let outcome = render_run_outcome(&report.outcome);
             let exit_code = run_outcome_exit_code(&report.outcome);
-            let Some(bytes) = captured else {
+            let Some((bytes, failure)) = captured else {
                 let (code, failure) = json_report_failure_diagnostics(
                     "executed run produced no captured program output",
                 );
                 eprint!("{failure}");
                 return Ok(code);
             };
-            emit_run_json_envelope(outcome, exit_code, &bytes, &report.authority_events)
+            emit_run_json_envelope(
+                outcome,
+                exit_code,
+                &bytes,
+                &report.authority_events,
+                failure.as_deref(),
+            )
         }
     }
 }
@@ -1891,11 +1910,38 @@ fn json_authority_audit_event(event: &run::AuthorityAuditEvent) -> String {
 /// no synthetic failure path. Reviewers verify infallibility by inspecting
 /// this function body: every operation (`push_str`, `to_string`, integer
 /// formatting) is infallible.
+fn json_run_failure(program: &Program, failure: &run::FailureValue) -> Option<String> {
+    let mut out = String::from("{\"chain\":[");
+    for (index, (variant, span, event_sequence)) in failure.causal_chain().enumerate() {
+        // A missing or ambiguous source leaves the existing envelope intact.
+        // Never attach coordinates to a guessed source.
+        let source_index = program.source_index_for_span(span)?;
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"identity\":{},\"origin\":{{\"source_index\":{},\"line\":{},\"column\":{}}}",
+            json_string(&variant.identity()),
+            source_index,
+            span.line,
+            span.column,
+        ));
+        if let Some(event_sequence) = event_sequence {
+            out.push_str(",\"event_sequence\":");
+            out.push_str(&event_sequence.to_string());
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    Some(out)
+}
+
 fn build_run_json_envelope(
     outcome: &str,
     exit_code: u8,
     program_bytes: &[u8],
     authority_events: &[run::AuthorityAuditEvent],
+    failure: Option<&str>,
 ) -> String {
     let mut out = String::from("{\"outcome\":");
     out.push_str(&json_string(outcome));
@@ -1915,7 +1961,12 @@ fn build_run_json_envelope(
         }
         out.push_str(&json_authority_audit_event(event));
     }
-    out.push_str("]}");
+    out.push(']');
+    if let Some(failure) = failure {
+        out.push_str(",\"failure\":");
+        out.push_str(failure);
+    }
+    out.push('}');
     out
 }
 
@@ -1924,8 +1975,10 @@ fn emit_run_json_envelope(
     exit_code: u8,
     program_bytes: &[u8],
     authority_events: &[run::AuthorityAuditEvent],
+    failure: Option<&str>,
 ) -> Result<ExitCode, String> {
-    let envelope = build_run_json_envelope(outcome, exit_code, program_bytes, authority_events);
+    let envelope =
+        build_run_json_envelope(outcome, exit_code, program_bytes, authority_events, failure);
     println!("{envelope}");
     Ok(ExitCode::from(exit_code))
 }
@@ -2217,6 +2270,7 @@ enum CheckFormat {
 enum RunFormat {
     Human,
     Json,
+    JsonFailureEvidence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3731,8 +3785,9 @@ fn parse_run_format(value: &str) -> Result<RunFormat, String> {
     match value {
         "human" => Ok(RunFormat::Human),
         "json" => Ok(RunFormat::Json),
+        "json-failure-evidence" => Ok(RunFormat::JsonFailureEvidence),
         other => Err(format!(
-            "unknown run format `{other}`; expected `human` or `json`"
+            "unknown run format `{other}`; expected `human`, `json`, or `json-failure-evidence`"
         )),
     }
 }
@@ -4280,6 +4335,7 @@ fn print_help() {
     println!(
         "  hum run [--timings] [--format human|json] [--trust-locality files.read=<path>] [--allow stdout.write] [--deny stdout.write] [--allow clock.replay] [--deny clock.replay] [--allow files.read=<path>] [--deny files.read] [--replay-tick <UInt>]... <file> [--entry <task>] [--args ...]"
     );
+    println!("  hum run --format json-failure-evidence <file> [--args ...]");
     println!("  hum graph [--timings] <file-or-dir>...");
     println!("  hum evidence [--format human|json] [--timings] <file-or-dir>...");
     println!(
@@ -5488,6 +5544,14 @@ mod tests {
 
         let options = parse_cli(vec![
             "run".to_string(),
+            "--format=json-failure-evidence".to_string(),
+            "examples/probes/bounded_stdout.hum".to_string(),
+        ])
+        .expect("opt-in JSON failure evidence format");
+        assert_eq!(options.run_format, RunFormat::JsonFailureEvidence);
+
+        let options = parse_cli(vec![
+            "run".to_string(),
             "--format".to_string(),
             "human".to_string(),
             "examples/probes/bounded_stdout.hum".to_string(),
@@ -5506,7 +5570,7 @@ mod tests {
         .expect_err("unknown run format");
         assert_eq!(
             error,
-            "unknown run format `yaml`; expected `human` or `json`"
+            "unknown run format `yaml`; expected `human`, `json`, or `json-failure-evidence`"
         );
     }
 
@@ -5519,10 +5583,48 @@ mod tests {
     }
 
     #[test]
+    fn run_json_source_index_distinguishes_files_with_identical_coordinates() {
+        let source = "task value() -> Int {\n  does:\n    return 5\n}\n";
+        let program = crate::ast::Program {
+            files: ["src/left/input.hum", "src/right/input.hum"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    crate::parser::parse_source_at_index(path.to_string(), source, index).file
+                })
+                .collect(),
+        };
+        let span = |file: &str| crate::diagnostic::Span {
+            file: file.to_string(),
+            line: 3,
+            column: 5,
+        };
+        assert_eq!(
+            program.source_index_for_span(&span("src/left/input.hum")),
+            Some(0)
+        );
+        assert_eq!(
+            program.source_index_for_span(&span(&"src/right/input.hum".replace('/', "\u{5c}"))),
+            Some(1)
+        );
+        assert_eq!(
+            program.source_index_for_span(&span("different/input.hum")),
+            None
+        );
+        let duplicate = crate::ast::Program {
+            files: vec![program.files[0].clone(), program.files[0].clone()],
+        };
+        assert_eq!(
+            duplicate.source_index_for_span(&span("src/left/input.hum")),
+            None
+        );
+    }
+
+    #[test]
     fn run_json_envelope_shape_is_well_formed() {
         // `build_run_json_envelope` is infallible: it returns `String`
         // directly, with no `Result` and no error arm.
-        let envelope = super::build_run_json_envelope("success", 0, &[104, 105], &[]);
+        let envelope = super::build_run_json_envelope("success", 0, &[104, 105], &[], None);
         assert_eq!(
             envelope,
             "{\"outcome\":\"success\",\"exit_code\":0,\"program_output_bytes\":[104,105],\"authority_events\":[]}"

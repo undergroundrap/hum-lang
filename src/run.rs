@@ -47,6 +47,7 @@ pub enum RunOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunReport {
     pub outcome: RunOutcome,
+    pub(crate) app_failure: Option<FailureValue>,
     pub diagnostics: Vec<Diagnostic>,
     pub authority_events: Vec<AuthorityAuditEvent>,
 }
@@ -466,9 +467,10 @@ struct ActiveIteration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FailureValue {
+pub(crate) struct FailureValue {
     root: FailureVariant,
     root_origin: Span,
+    file_event_sequence: Option<usize>,
     steps: Vec<FailureStep>,
     requested_byte_limit: Option<i64>,
 }
@@ -491,6 +493,7 @@ impl FailureValue {
         Self {
             root,
             root_origin,
+            file_event_sequence: None,
             steps: Vec::new(),
             requested_byte_limit: None,
         }
@@ -519,6 +522,23 @@ impl FailureValue {
                 FailureStep::Propagate { .. } => None,
             })
             .unwrap_or_else(|| self.root.identity())
+    }
+
+    pub(crate) fn causal_chain(
+        &self,
+    ) -> impl Iterator<Item = (&FailureVariant, &Span, Option<usize>)> {
+        self.steps
+            .iter()
+            .rev()
+            .filter_map(|step| match step {
+                FailureStep::Wrap { outer, span, .. } => Some((outer, span, None)),
+                FailureStep::Propagate { .. } => None,
+            })
+            .chain(std::iter::once((
+                &self.root,
+                &self.root_origin,
+                self.file_event_sequence,
+            )))
     }
 
     fn render(&self) -> String {
@@ -614,6 +634,7 @@ pub(crate) fn run_program_with_adapters(
         Err(message) => {
             return RunReport {
                 outcome: RunOutcome::Trap(message),
+                app_failure: None,
                 diagnostics: Vec::new(),
                 authority_events: Vec::new(),
             };
@@ -729,11 +750,13 @@ pub(crate) fn run_command_capture_json(
         let report = match result {
             Ok(()) => RunReport {
                 outcome: RunOutcome::AppSuccess,
+                app_failure: None,
                 diagnostics: Vec::new(),
                 authority_events: Vec::new(),
             },
             Err(message) => RunReport {
                 outcome: RunOutcome::NativeFailure(message),
+                app_failure: None,
                 diagnostics: Vec::new(),
                 authority_events: Vec::new(),
             },
@@ -817,6 +840,7 @@ pub(crate) fn run_program_with_file_adapters(
         Err(message) => {
             return RunReport {
                 outcome: RunOutcome::Trap(message),
+                app_failure: None,
                 diagnostics: Vec::new(),
                 authority_events: Vec::new(),
             };
@@ -851,6 +875,7 @@ fn run_program_with_occurrences_and_file_adapters(
             Err(error) => {
                 return RunReport {
                     outcome: RunOutcome::Trap(format!("diagnostic invariant failure: {error:?}")),
+                    app_failure: None,
                     diagnostics: Vec::new(),
                     authority_events: Vec::new(),
                 };
@@ -888,6 +913,7 @@ fn run_program_with_occurrences_and_file_adapters(
         active_callable_applications: RefCell::new(Vec::new()),
         authority_events: RefCell::new(Vec::new()),
     };
+    let mut app_failure = None;
     let outcome = match interpreter.run(entry, raw_args) {
         Ok((TaskResult::Returned(value), false)) => match display_value(&value) {
             Ok(display) => RunOutcome::Success(display),
@@ -898,7 +924,11 @@ fn run_program_with_occurrences_and_file_adapters(
             "app start returned a non-Unit value after static checking".to_string(),
         ),
         Ok((TaskResult::Failed(value), false)) => RunOutcome::Failure(value.render()),
-        Ok((TaskResult::Failed(value), true)) => RunOutcome::AppFailure(value.render()),
+        Ok((TaskResult::Failed(value), true)) => {
+            let rendered = value.render();
+            app_failure = Some(value);
+            RunOutcome::AppFailure(rendered)
+        }
         Ok((TaskResult::ContractViolation, _)) => RunOutcome::ContractViolation,
         Err(message) if message == DIAGNOSTIC_PREFLIGHT_REJECTED => RunOutcome::PreflightRejected,
         Err(message) => RunOutcome::Trap(message),
@@ -907,6 +937,7 @@ fn run_program_with_occurrences_and_file_adapters(
     let authority_events = interpreter.authority_events.into_inner();
     RunReport {
         outcome,
+        app_failure,
         diagnostics,
         authority_events,
     }
@@ -1116,7 +1147,12 @@ fn replay_failure(variant: &str, span: Span) -> FailureValue {
     )
 }
 
-fn file_failure(variant: &str, span: Span, requested_byte_limit: Option<i64>) -> FailureValue {
+fn file_failure(
+    variant: &str,
+    span: Span,
+    requested_byte_limit: Option<i64>,
+    file_event_sequence: usize,
+) -> FailureValue {
     let mut failure = FailureValue::root(
         FailureVariant {
             root: "FileReadError".to_string(),
@@ -1125,6 +1161,7 @@ fn file_failure(variant: &str, span: Span, requested_byte_limit: Option<i64>) ->
         span,
     );
     failure.requested_byte_limit = requested_byte_limit;
+    failure.file_event_sequence = Some(file_event_sequence);
     failure
 }
 
@@ -3319,7 +3356,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         );
 
         if decision != GrantDecision::Allowed {
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3335,10 +3372,11 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 "denied",
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         }
         if !grant_matches {
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3354,6 +3392,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 "outside_grant",
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         }
 
@@ -3370,7 +3409,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                         "lexical_revalidation_failed_before_candidate_access_v0",
                     ),
                 };
-                self.record_file_exercise(
+                let event_sequence = self.record_file_exercise(
                     &request_id,
                     &policy,
                     decision,
@@ -3386,6 +3425,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     variant,
                     policy.call_span,
                     requested_limit,
+                    event_sequence,
                 )));
             }
         };
@@ -3430,7 +3470,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     .classifier_unproven_reason()
                     .unwrap_or_else(|| revalidated.locality()),
             );
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3446,6 +3486,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 "unavailable",
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         };
 
@@ -3457,7 +3498,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     locality.evidence_lines.push(
                         "candidate open skipped: requested byte limit out of range".to_string(),
                     );
-                    self.record_file_exercise(
+                    let event_sequence = self.record_file_exercise(
                         &request_id,
                         &policy,
                         decision,
@@ -3473,6 +3514,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                         error.variant(),
                         policy.call_span,
                         requested_limit,
+                        event_sequence,
                     )));
                 }
             };
@@ -3528,7 +3570,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                         bundle.evidence_lines.len(),
                     )
                 );
-                self.record_file_exercise(
+                let event_sequence = self.record_file_exercise(
                     &request_id,
                     &policy,
                     decision,
@@ -3544,6 +3586,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     failure.error.variant(),
                     policy.call_span,
                     requested_limit,
+                    event_sequence,
                 )));
             }
         };
@@ -3580,7 +3623,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     bundle.evidence_lines.len(),
                 )
             );
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3596,6 +3639,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 error.variant(),
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         }
 
@@ -3632,7 +3676,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     bundle.evidence_lines.len(),
                 )
             );
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3648,6 +3692,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 error.variant(),
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         }
 
@@ -3679,7 +3724,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     bundle.evidence_lines.len(),
                 )
             );
-            self.record_file_exercise(
+            let event_sequence = self.record_file_exercise(
                 &request_id,
                 &policy,
                 decision,
@@ -3695,6 +3740,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 error.variant(),
                 policy.call_span,
                 requested_limit,
+                event_sequence,
             )));
         }
 
@@ -3722,7 +3768,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                         bundle.evidence_lines.len(),
                     )
                 );
-                self.record_file_exercise(
+                let event_sequence = self.record_file_exercise(
                     &request_id,
                     &policy,
                     decision,
@@ -3738,6 +3784,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     error.variant(),
                     policy.call_span,
                     requested_limit,
+                    event_sequence,
                 )));
             }
         };
@@ -4328,7 +4375,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         result: &'static str,
         locality: LocalityBundle,
         requested_byte_limit: Option<i64>,
-    ) {
+    ) -> usize {
         let mut events = self.authority_events.borrow_mut();
         let event_sequence = events.len() + 1;
         events.push(file_audit_event(
@@ -4349,6 +4396,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             locality,
             requested_byte_limit,
         ));
+        event_sequence
     }
 
     /// Base locality bundle for a classified exercise: attestation/allow

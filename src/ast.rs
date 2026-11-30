@@ -2023,6 +2023,25 @@ impl Item {
 }
 
 impl Program {
+    /// Resolve a runtime span to the parser's file index without exporting its path.
+    pub(crate) fn source_index_for_span(&self, span: &Span) -> Option<usize> {
+        // The resolver renders operation spans with portable separators; statement
+        // spans can still use the input spelling. Both refer to the parsed file.
+        let path = span.file.replace('\\', "/");
+        let mut matches = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path.replace('\\', "/") == path);
+        let (ordinal, file) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let binding = file.canonical_core_file_witness().ok()?.binding();
+        (binding.semantic_file_index == ordinal && binding.normalized_path.as_ref() == path)
+            .then_some(binding.semantic_file_index)
+    }
+
     pub(crate) fn canonical_core_expectation<'a>(
         &'a self,
         item: &'a Item,
