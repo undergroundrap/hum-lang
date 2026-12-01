@@ -1020,7 +1020,7 @@ Delayed until the formal core, graph, diagnostics, and tooling can explain them:
 ```powershell
 hum check <file-or-dir>...
 hum check --format json <file-or-dir>...
-hum run <file> [--entry <task>] [--args ...]
+hum run [--format human|json|json-failure-evidence] <file> [--entry <task>] [--args ...]
 hum graph <file-or-dir>...
 hum evidence <file-or-dir>...
 hum evidence --format json <file-or-dir>...
@@ -1083,7 +1083,28 @@ hum version
 hum version --format json
 ```
 
-Bootstrap examples:
+### Run JSON failure evidence
+
+`hum run --format json-failure-evidence <file>` opts in to structured
+application failure evidence. Plain `--format json` keeps its existing output.
+
+The opt-in envelope can include `failure.chain` with the outer typed identity
+first and the root cause last. Each chain element has an `identity` and an
+`origin` containing `source_index`, `line`, and `column`. Resolve `source_index`
+against the zero-based list of source inputs in that invocation. Today `hum run`
+takes one source file, so index `0` refers to that file. Values after `--args`
+are program arguments.
+
+When a chain element has a numeric `event_sequence`, resolve it by matching the
+same value within that envelope's `authority_events`. The event carries the
+file operation's limit and result. A chain element without `event_sequence` has
+no associated file-refusal event.
+
+An absent `failure` means no interpreted-app failure chain was projected. This
+can occur on success, on preflight rejection, or when a failure's source
+origins cannot be resolved. Read `outcome` and `exit_code` for every envelope.
+
+### Bootstrap examples
 
 ```powershell
 cargo run -- check examples

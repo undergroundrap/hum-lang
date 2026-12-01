@@ -344,14 +344,22 @@ fn probe_no_trust(program: &Path, fixture: &str, json: bool) -> std::process::Ou
 /// The attested invocation: `--trust-locality files.read=<path>` precedes
 /// `--args` (after `--args` it would be a program arg).
 fn run_with_trust(program: &Path, fixture: &str, json: bool) -> std::process::Output {
+    run_with_trust_format(program, fixture, json.then_some("json"))
+}
+
+fn run_with_trust_format(
+    program: &Path,
+    fixture: &str,
+    format: Option<&str>,
+) -> std::process::Output {
     let mut args = vec![
         "--allow".to_owned(),
         "stdout.write".to_owned(),
         format!("--allow=files.read={fixture}"),
     ];
-    if json {
+    if let Some(format) = format {
         args.push("--format".to_owned());
-        args.push("json".to_owned());
+        args.push(format.to_owned());
     }
     args.push("--trust-locality".to_owned());
     args.push(format!("files.read={fixture}"));
@@ -1319,51 +1327,60 @@ fn json_envelope_empty_output_shape() {
     // an envelope with an empty program_output_bytes array, exit_code 0,
     // and stdout carrying only the envelope line.
     let (_dir, program) = write_program("d5_empty_output", EMPTY_OUTPUT_PROGRAM);
-    let fixture = fixture_path();
-    let args = vec![
-        "--format".to_owned(),
-        "json".to_owned(),
-        "--allow".to_owned(),
-        "stdout.write".to_owned(),
-        "--args".to_owned(),
-        fixture,
-    ];
-    let run = run_hum_run(&args, &program, None);
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "empty-output run must exit 0: {stderr}"
-    );
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    // println! emits the envelope plus exactly one trailing newline: stdout
-    // carries nothing else.
-    assert_eq!(
-        stdout.lines().count(),
-        1,
-        "JSON mode stdout must be exactly the envelope line: {stdout:?}"
-    );
-    let envelope = stdout.trim_end_matches('\n');
-    assert_eq!(
-        stdout,
-        format!("{envelope}\n"),
-        "stdout must be the envelope plus one trailing newline"
-    );
-    assert_eq!(
-        envelope_head_outcome(envelope),
-        "app_success",
-        "empty-output run must report app_success"
-    );
-    assert_eq!(
-        envelope_head_exit_code(envelope),
-        0,
-        "empty-output run must report exit_code 0"
-    );
-    assert_eq!(
-        envelope_program_output_bytes(envelope),
-        Vec::<u8>::new(),
-        "empty output must produce an empty program_output_bytes array"
-    );
+    for format in ["json", "json-failure-evidence"] {
+        let args = vec![
+            "--format".to_owned(),
+            format.to_owned(),
+            "--allow".to_owned(),
+            "stdout.write".to_owned(),
+            "--args".to_owned(),
+            fixture_path(),
+        ];
+        let run = run_hum_run(&args, &program, None);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "empty-output run must exit 0: {stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        // println! emits the envelope plus exactly one trailing newline: stdout
+        // carries nothing else.
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "JSON mode stdout must be exactly the envelope line: {stdout:?}"
+        );
+        let envelope = stdout.trim_end_matches('\n');
+        assert_eq!(
+            stdout,
+            format!("{envelope}\n"),
+            "stdout must be the envelope plus one trailing newline"
+        );
+        assert_eq!(
+            envelope_head_outcome(envelope),
+            "app_success",
+            "empty-output run must report app_success"
+        );
+        assert_eq!(
+            envelope_head_exit_code(envelope),
+            0,
+            "empty-output run must report exit_code 0"
+        );
+        assert_eq!(
+            envelope_program_output_bytes(envelope),
+            Vec::<u8>::new(),
+            "empty output must produce an empty program_output_bytes array"
+        );
+        assert_eq!(
+            stdout,
+            concat!(
+                r#"{"outcome":"app_success","exit_code":0,"program_output_bytes":[],"authority_events":[]}"#,
+                "\n",
+            ),
+            "{format} must preserve the success envelope",
+        );
+    }
 }
 
 #[test]
@@ -1436,6 +1453,324 @@ fn json_envelope_partial_output_on_ordinary_failure() {
 }
 
 #[test]
+fn only_run_advertises_and_accepts_json_failure_evidence() {
+    let help = Command::new(hum_binary())
+        .args(["run", "--help"])
+        .output()
+        .expect("read run help");
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stderr.is_empty());
+    let stdout = String::from_utf8(help.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("json-failure-evidence"))
+            .collect::<Vec<_>>(),
+        ["  hum run --format json-failure-evidence <file> [--args ...]"],
+    );
+
+    let program =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/probes/fallible_app_entry.hum");
+    for (command, format, expected) in [
+        (
+            "run",
+            "invalid",
+            "error: unknown run format `invalid`; expected `human`, `json`, or `json-failure-evidence`",
+        ),
+        (
+            "check",
+            "json-failure-evidence",
+            "error: unknown check format `json-failure-evidence`; expected `human` or `json`",
+        ),
+    ] {
+        let output = Command::new(hum_binary())
+            .args([command, "--format", format])
+            .arg(&program)
+            .output()
+            .expect("reject invalid command output format");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim_end(), expected);
+    }
+}
+
+#[test]
+fn json_failure_evidence_is_omitted_on_preflight_rejection() {
+    let program = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/effect_check/session_w_missing_fails_when_fail.hum");
+    let run = run_hum_run(
+        &[
+            "--format=json-failure-evidence".to_owned(),
+            "--entry".to_owned(),
+            "caller".to_owned(),
+        ],
+        &program,
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("error[H0907]"), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        concat!(
+            r#"{"outcome":"preflight_rejected","exit_code":2,"program_output_bytes":[],"authority_events":[]}"#,
+            "\n",
+        ),
+    );
+}
+
+#[test]
+fn json_pure_app_failure_source_is_independent_of_input_path_spelling() {
+    let (directory, program) = write_program(
+        "pure_failure_source_index",
+        include_str!("../examples/probes/fallible_app_entry.hum"),
+    );
+    let mut captured = None;
+    for input in [program.as_os_str(), program.file_name().unwrap()] {
+        let output = Command::new(hum_binary())
+            .current_dir(&directory)
+            .arg("run")
+            .arg(input)
+            .args(["--format", "json-failure-evidence", "--args", "true"])
+            .output()
+            .expect("run pure failure without grants");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let envelope = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            envelope.trim_end(),
+            concat!(
+                r#"{"outcome":"app_failure","exit_code":1,"program_output_bytes":[],"authority_events":[],"failure":"#,
+                r#"{"chain":[{"identity":"LaunchError.requested","origin":{"source_index":0,"line":23,"column":9}}]}}"#,
+            )
+        );
+        if let Some(first) = captured.replace(envelope.clone()) {
+            assert_eq!(envelope, first);
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn json_bounded_file_refusal_matches_typed_origin_to_same_input_call() {
+    let probe = include_str!("../examples/probes/exact_file_read.hum").replace(
+        "files_read_text(input)",
+        "files_read_text_bounded(input, 4096)",
+    );
+    let (directory, program) = write_program("bounded_failure_source_index", &probe);
+    let input = directory.join("over-limit.txt");
+    std::fs::write(&input, [b'a'; 4097]).expect("write a valid UTF-8 over-limit fixture");
+
+    // This single run supplies both the failure and the matching file event.
+    let output = run_with_trust_format(
+        &program,
+        input.to_str().unwrap(),
+        Some("json-failure-evidence"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let envelope = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(envelope_head_exit_code(&envelope), 1);
+    assert_eq!(envelope_head_outcome(&envelope), "app_failure");
+    assert!(envelope_program_output_bytes(&envelope).is_empty());
+    let events = authority_event_slices(&envelope);
+    let matches: Vec<_> = events
+        .iter()
+        .copied()
+        .filter(|event| {
+            event_string_field(event, "event_kind") == "operation_exercise"
+                && event_string_field(event, "capability_id") == "files.read"
+        })
+        .collect();
+    let [event] = matches.as_slice() else {
+        panic!("expected one files.read exercise: {envelope}");
+    };
+    assert_eq!(
+        event_string_field(event, "result"),
+        "requested_byte_limit_exceeded_v0"
+    );
+    assert_eq!(
+        PathBuf::from(event_string_field(event, "native_path_identity")),
+        input
+    );
+    for fact in [
+        r#""native_path_matched":true"#,
+        r#""adapter_called":true"#,
+        r#""requested_byte_limit":4096"#,
+        r#""byte_count":0"#,
+    ] {
+        assert!(event.contains(fact), "missing {fact}: {event}");
+    }
+
+    let (line, statement) = probe
+        .lines()
+        .enumerate()
+        .find(|(_, text)| text.contains("let text = try files_read_text_bounded("))
+        .expect("bounded read statement exists");
+    let line = line + 1;
+    let wrapper_column = statement.find("let text").unwrap() + 1;
+    let call_column = statement.find("files_read_text_bounded").unwrap() + 1;
+    let (_, span) = event.split_once(r#""call_span":{"#).unwrap();
+    let (span, _) = span.split_once('}').unwrap();
+    // Index 0 identifies the sole compiler input in this argv, so the file
+    // comparison is required in addition to line and column.
+    assert_eq!(
+        event_string_field(span, "file"),
+        program.to_str().unwrap().replace('\\', "/")
+    );
+    assert!(span.ends_with(&format!(r#","line":{line},"column":{call_column}"#)));
+
+    let origin = |column| format!(r#"{{"source_index":0,"line":{line},"column":{column}}}"#);
+    let wrapper = origin(wrapper_column);
+    let cause = origin(call_column);
+    let sequence = exercise_sequence(event);
+    let expected = format!(
+        r#"{{"chain":[{{"identity":"FileAppError.file","origin":{wrapper}}},{{"identity":"FileReadError.too_large","origin":{cause},"event_sequence":{sequence}}}]}}"#
+    );
+    let (_, failure) = envelope.trim_end().split_once(r#","failure":"#).unwrap();
+    assert_eq!(failure.strip_suffix('}').unwrap(), expected);
+}
+
+fn exercise_sequence(event: &str) -> usize {
+    let (_, value) = event.split_once(r#""event_sequence":"#).unwrap();
+    value.split_once(',').unwrap().0.parse().unwrap()
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn json_repeated_bounded_read_links_the_exact_refusal() {
+    let source = r#"type RepeatReadError {
+  code: Text
+}
+
+app repeat_bounded_read {
+  why:
+    exercise the same bounded read site twice without writing output
+
+  uses:
+    files.read
+
+  starts with:
+    run_reads
+
+  task run_reads(input: Path) -> Result Unit, RepeatReadError {
+    why:
+      read at the exact limit then refuse one byte over the next limit
+
+    uses:
+      files.read
+
+    fails when:
+      a bounded file read fails
+
+    allocates:
+      two byte limits and bounded read text
+
+    does:
+      let limits: List UInt = [4096, 4095]
+      for each limit in limits {
+        let text = try files_read_text_bounded(input, limit) or fail RepeatReadError.read
+      }
+      return
+  }
+}
+"#;
+    let (directory, program) = write_program("repeated_bounded_failure_evidence", source);
+    let fixture = directory.join("exact-cap.txt");
+    std::fs::write(&fixture, [b'a'; 4096]).unwrap();
+    let input = fixture.to_str().unwrap();
+
+    let output = run_hum_run(
+        &[
+            "--format=json-failure-evidence".to_string(),
+            format!("--allow=files.read={input}"),
+            "--trust-locality".to_string(),
+            format!("files.read={input}"),
+            "--args".to_string(),
+            input.to_string(),
+        ],
+        &program,
+        None,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let envelope = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(envelope_head_exit_code(&envelope), 1);
+    assert_eq!(envelope_head_outcome(&envelope), "app_failure");
+    assert!(envelope_program_output_bytes(&envelope).is_empty());
+
+    let exercises: Vec<_> = authority_event_slices(&envelope)
+        .into_iter()
+        .filter(|event| {
+            event_string_field(event, "event_kind") == "operation_exercise"
+                && event_string_field(event, "capability_id") == "files.read"
+        })
+        .collect();
+    let [success, refusal] = exercises.as_slice() else {
+        panic!("expected two files.read exercises: {envelope}");
+    };
+    assert_eq!(
+        event_string_field(success, "result"),
+        "exact_utf8_read_succeeded_v0"
+    );
+    assert_eq!(
+        event_string_field(refusal, "result"),
+        "requested_byte_limit_exceeded_v0"
+    );
+    assert!(success.contains(r#""requested_byte_limit":4096"#));
+    assert!(success.contains(r#""byte_count":4096"#));
+    assert!(refusal.contains(r#""requested_byte_limit":4095"#));
+    assert!(refusal.contains(r#""byte_count":0"#));
+    for event in [success, refusal] {
+        assert!(event.contains(r#""adapter_called":true"#));
+        assert_eq!(
+            PathBuf::from(event_string_field(event, "native_path_identity")),
+            fixture
+        );
+    }
+    assert_eq!(
+        event_string_field(success, "bound_file_identity"),
+        event_string_field(refusal, "bound_file_identity")
+    );
+    let call_span = |event: &str| -> String {
+        let (_, span) = event.split_once(r#""call_span":{"#).unwrap();
+        span.split_once('}').unwrap().0.to_string()
+    };
+    let span = call_span(success);
+    assert_eq!(span, call_span(refusal));
+    assert_eq!(
+        event_string_field(&span, "file"),
+        program.to_str().unwrap().replace('\\', "/")
+    );
+
+    let (line, statement) = source
+        .lines()
+        .enumerate()
+        .find(|(_, text)| text.contains("let text = try files_read_text_bounded("))
+        .unwrap();
+    let line = line + 1;
+    let wrapper_column = statement.find("let text").unwrap() + 1;
+    let call_column = statement.find("files_read_text_bounded").unwrap() + 1;
+    assert!(span.ends_with(&format!(r#","line":{line},"column":{call_column}"#)));
+
+    let success_sequence = exercise_sequence(success);
+    let refusal_sequence = exercise_sequence(refusal);
+    assert!(success_sequence < refusal_sequence);
+    let origin = |column| format!(r#"{{"source_index":0,"line":{line},"column":{column}}}"#);
+    let wrapper = origin(wrapper_column);
+    let cause = origin(call_column);
+    let expected = format!(
+        r#"{{"chain":[{{"identity":"RepeatReadError.read","origin":{wrapper}}},{{"identity":"FileReadError.too_large","origin":{cause},"event_sequence":{refusal_sequence}}}]}}"#
+    );
+    let (_, failure) = envelope.trim_end().split_once(r#","failure":"#).unwrap();
+    assert_eq!(failure.strip_suffix('}').unwrap(), expected);
+}
+
+#[test]
 fn json_envelope_exit_code_is_authoritative() {
     // D5 output control 4: the envelope's exit_code equals the process exit
     // code the CLI reports -- the envelope is authoritative, never a second
@@ -1457,6 +1792,14 @@ fn json_envelope_exit_code_is_authoritative() {
         "empty-failure run must exit 1: {stderr}"
     );
     let envelope = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        envelope,
+        concat!(
+            r#"{"outcome":"app_failure","exit_code":1,"program_output_bytes":[],"authority_events":[]}"#,
+            "\n",
+        ),
+        "plain JSON must preserve the application-failure envelope",
+    );
     let envelope = envelope.trim_end();
     assert_eq!(
         envelope_head_exit_code(envelope),
