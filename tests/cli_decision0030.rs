@@ -1290,3 +1290,212 @@ task verify_value(input: Sample) -> Result Unit, ProbeError {
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     assert!(run.stdout.is_empty() && run.stderr.is_empty(), "{run:?}");
 }
+
+const H0646_ORIGINAL: &str = r#"task render_issue() -> Text {
+  does:
+    let prefix: Text = "error="
+    let field: Text = "hostname"
+    return prefix + field
+}
+"#;
+
+const H0646_HELP: &str = "Supply integer operands to `+`.";
+
+fn assert_h0646_site(path: &Path, plain: &str, json: &str, line: usize, column: usize, hint: &str) {
+    let file = path.to_string_lossy();
+    let message = format!("Integer `+` requires integer operands. {hint}");
+    assert!(
+        plain.contains(&format!(
+            "{file}:{line}:{column}: error[H0646]: {message}\n  help: {H0646_HELP}\n"
+        )),
+        "{plain}"
+    );
+    let row = check_json_error_rows(json).next().expect("H0646 row");
+    assert!(row.contains(&format!(r#""message": {message:?}"#)), "{row}");
+    assert!(
+        row.contains(&format!(
+            r#""span": {{"file": {file:?}, "line": {line}, "column": {column}}}"#
+        )),
+        "{row}"
+    );
+    assert!(row.contains(&format!(r#""help": {H0646_HELP:?}"#)), "{row}");
+}
+
+#[test]
+fn cli_h0646_reports_each_bad_addition_at_the_expression_start() {
+    for (name, source, line, hint) in [
+        (
+            "h0646_both",
+            H0646_ORIGINAL,
+            5,
+            "Both operands have type `Text`.",
+        ),
+        (
+            "h0646_left",
+            "task text_left() -> Text {\n  does:\n    return \"error=\" + 1\n}\n",
+            3,
+            "The left operand has type `Text`.",
+        ),
+        (
+            "h0646_right",
+            "task text_right_local() -> Int {\n  does:\n    let suffix: Text = \"hostname\"\n    return 1 + suffix\n}\n",
+            4,
+            "The right operand has type `Text`.",
+        ),
+    ] {
+        let path = write_cli_fixture(name, source);
+        let (plain, json) = assert_check_pair(&path, &["H0646"], H0907_FULL_STAGES);
+        assert_h0646_site(&path, &plain, &json, line, 12, hint);
+    }
+    let path = write_cli_fixture(
+        "h0646_two_sites",
+        "task both() -> Unit {\n  does:\n    let a: Text = \"a\"\n    let b: Text = \"b\"\n    let first: Text = a + b\n    let second: Text = b + a\n    return\n}\n",
+    );
+    assert_check_pair(&path, &["H0646", "H0646"], H0907_FULL_STAGES);
+}
+
+#[test]
+fn cli_h0646_only_refuses_implicit_standalone_run_after_argument_validation() {
+    let path = write_cli_fixture("h0646_run", H0646_ORIGINAL);
+    let (check, _) = assert_check_pair(&path, &["H0646"], H0907_FULL_STAGES);
+    let plain = run_hum(&["run"], &path);
+    assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+    assert!(plain.stdout.is_empty());
+    assert_eq!(plain.stderr, check.as_bytes());
+
+    for format in ["json", "json-failure-evidence"] {
+        let out = run_hum(&["run", "--format", format], &path);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stderr, check.as_bytes());
+        assert_eq!(
+            out.stdout,
+            b"{\"outcome\":\"not_executed\",\"exit_code\":1,\"program_output_bytes\":[],\"authority_events\":[]}\n",
+        );
+    }
+    for format in [None, Some("json")] {
+        let mut explicit = Command::new(hum_binary());
+        let mut wrong_argument = Command::new(hum_binary());
+        explicit.arg("run");
+        wrong_argument.arg("run");
+        if let Some(format) = format {
+            explicit.args(["--format", format]);
+            wrong_argument.args(["--format", format]);
+        }
+        let out = explicit
+            .arg(&path)
+            .args(["--entry", "render_issue"])
+            .output()
+            .unwrap();
+        let wrong = wrong_argument
+            .arg(&path)
+            .args(["--args", "unexpected"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(wrong.status.code(), Some(2), "{wrong:?}");
+        if format.is_some() {
+            assert!(out.stderr.is_empty() && wrong.stderr.is_empty());
+            let expected = b"{\"outcome\":\"trap\",\"exit_code\":2,\"program_output_bytes\":[],\"authority_events\":[]}\n";
+            assert_eq!(out.stdout, expected);
+            assert_eq!(wrong.stdout, expected);
+        } else {
+            assert!(out.stdout.is_empty() && wrong.stdout.is_empty());
+            assert_eq!(out.stderr, b"runtime trap: expected Int value, got Text\n");
+            assert_eq!(
+                wrong.stderr,
+                b"runtime trap: task `render_issue` expects 0 argument(s), got 1\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_h0646_preserves_text_literals_and_integer_addition() {
+    for (name, source, expected) in [
+        (
+            "h0646_literal",
+            "task text_with_plus() -> Text {\n  does:\n    return \"a + b\"\n}\n",
+            "a + b\n",
+        ),
+        (
+            "h0646_integer",
+            "task add() -> Int {\n  ensures:\n    result == 5\n  does:\n    let left: Int = 2\n    let right: Int = 3\n    return left + right\n}\n",
+            "5\n",
+        ),
+    ] {
+        let path = write_cli_fixture(name, source);
+        assert_check_pair(&path, &[], H0907_FULL_STAGES);
+        let run = run_hum(&["run"], &path);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert_eq!(run.stdout, expected.as_bytes());
+        assert!(run.stderr.is_empty(), "{run:?}");
+        let json = run_hum(&["run", "--format", "json"], &path);
+        assert_eq!(json.status.code(), Some(0), "{json:?}");
+        assert_eq!(json.stdout, b"{\"outcome\":\"success\",\"exit_code\":0,\"program_output_bytes\":[],\"authority_events\":[]}\n");
+    }
+    let path = write_cli_fixture(
+        "h0646_shadowed",
+        "task numeric_shadow(name: Text) -> Unit {\n  does:\n    if true {\n      let name: Int = 2\n      let sum: Int = name + 3\n    }\n    return\n}\n",
+    );
+    assert_check_pair(&path, &[], H0907_FULL_STAGES);
+}
+
+#[test]
+fn cli_h0646_preserves_existing_errors_and_h0907_conflict() {
+    let unresolved = write_cli_fixture(
+        "h0646_unresolved",
+        &H0646_ORIGINAL.replace("prefix + field", "prefix + missing"),
+    );
+    assert_check_pair(
+        &unresolved,
+        &["H0601"],
+        r#""parse", "source_check", "app_entry", "path_boundary", "callable", "capability_root", "resolve""#,
+    );
+    let early = write_cli_fixture(
+        "h0646_early_return",
+        &format!(
+            "task bad(title: Text) -> UInt {{\n  does:\n    return title\n}}\n{H0646_ORIGINAL}"
+        ),
+    );
+    assert_check_pair(&early, &["H0606"], H0907_TYPE_STAGES);
+    let adjacent = write_cli_fixture(
+        "h0646_adjacent_h0643",
+        "task add(a: Int, b: Int) -> UInt {\n  does:\n    return a + b\n}\n",
+    );
+    assert_check_pair(&adjacent, &["H0643"], H0907_FULL_STAGES);
+    let earlier_full_type = write_cli_fixture(
+        "h0646_h0643_conflict",
+        "task both() -> Unit {\n  does:\n    let first: Int = 1 + \"a\"\n    let second: Int = \"b\" + 2\n    return\n}\n",
+    );
+    assert_check_pair(&earlier_full_type, &["H0643"], H0907_FULL_STAGES);
+
+    let with_text = |app: &str| {
+        app.replace(
+            "      let value = try source()",
+            "      let prefix: Text = \"error=\"\n      let field: Text = \"hostname\"\n      let combined: Text = prefix + field\n      let value = try source()",
+        )
+    };
+    let missing = write_cli_fixture("h0646_also_h0907", &with_text(H0907_APP));
+    let (plain, json) = assert_check_pair(&missing, &["H0907"], H0907_FULL_STAGES);
+    let file = missing.to_string_lossy().replace('\\', "/");
+    assert!(
+        plain.contains(&format!(
+            "{file}:29:23: error[H0907]: typed failure requires a meaningful"
+        )),
+        "{plain}"
+    );
+    assert_eq!(plain.matches(": warning[").count(), 4);
+    assert_eq!(check_json_rows(&json).count(), 5);
+    let declared = write_cli_fixture("h0646_h0907_declared", &with_text(&h0907_declared_app()));
+    let (plain, json) = assert_check_pair(&declared, &["H0646"], H0907_FULL_STAGES);
+    assert_eq!(plain.matches(": warning[").count(), 4);
+    assert_eq!(check_json_rows(&json).count(), 5);
+    assert_h0646_site(
+        &declared,
+        &plain,
+        &json,
+        30,
+        28,
+        "Both operands have type `Text`.",
+    );
+}

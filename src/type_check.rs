@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::app_entry::CanonicalNativeLayout;
 use crate::ast::{
-    CanonicalCoreOwnerBinding, CanonicalExpression, CanonicalExpressionKind, Item,
+    CanonicalCompletionEvent, CanonicalCoreOwnerBinding, CanonicalExpression,
+    CanonicalExpressionKind, CanonicalStatementEventField, CanonicalStatementEventValue, Item,
     ParsedBinaryOperator, ParsedBodyStatement, ParsedBodyStatementKind, Program, Task,
     TypeSyntaxKind,
 };
@@ -1544,45 +1545,215 @@ fn collect_checked_returns_from_items(
                 collect_checked_returns_from_items(program, &app.items, blocked, checked_returns)
             }
             Item::Task(task) => {
-                checked_returns.extend(checked_returns_for_task(program, item, task, blocked))
+                checked_returns.extend(checked_returns_for_task(program, task, blocked))
             }
             _ => {}
         }
     }
 }
 
-fn checked_returns_for_task(
+fn checked_returns_for_task(program: &Program, task: &Task, blocked: bool) -> Vec<CheckedReturn> {
+    let mut checked_returns = Vec::new();
+    walk_task_types(program, task, false, |statement, _, scopes| {
+        if statement.kind == "return" {
+            checked_returns.push(checked_return(task, statement, scopes, blocked));
+        }
+    });
+    checked_returns
+}
+
+fn walk_task_types(
     program: &Program,
-    item: &Item,
     task: &Task,
-    blocked: bool,
-) -> Vec<CheckedReturn> {
+    track_unknown_bindings: bool,
+    mut visit: impl FnMut(&BodyStatement, &ParsedBodyStatement, &TypeScopeStack<TypeFact>),
+) {
     let Some(section) = task.section("does") else {
-        return Vec::new();
+        return;
     };
     let body = core_body::analyze_does_section(
         program
-            .canonical_core_expectation(item, section)
+            .canonical_core_expectation_for_task(task, section)
             .expect("live type-check task must have parser authority"),
     );
     let mut scopes = TypeScopeStack::new(initial_task_type_environment(task));
-    let mut checked_returns = Vec::new();
-
-    for statement in &body.statements {
-        // WO28 #16: block scoping must match the resolver. The shared
-        // TypeScopeStack pushes a new scope for block openers and pops on
-        // block close, so `let` bindings inside if/for-each/while/loop
-        // blocks don't leak out and shadowed outer facts are restored.
+    for (statement, parsed) in body
+        .statements
+        .iter()
+        .zip(section.body_syntax.iter().flatten())
+    {
         scopes.handle_block_boundary(statement.kind);
-        if statement.kind == "return" {
-            checked_returns.push(checked_return(task, statement, &scopes, blocked));
-        }
-        if let Some((name, fact)) = binding_type_fact(statement, &scopes) {
+        visit(statement, parsed, &scopes);
+        let binding = if track_unknown_bindings {
+            arithmetic_binding_fact(statement, parsed, &scopes)
+        } else {
+            binding_type_fact(statement, &scopes)
+        };
+        if let Some((name, fact)) = binding {
             scopes.insert(&name, fact);
         }
     }
+}
 
-    checked_returns
+// A local with no established type still shadows any outer fact. Keep this
+// bookkeeping private to the body finding so legacy return checks are unchanged.
+fn arithmetic_binding_fact(
+    statement: &BodyStatement,
+    parsed: &ParsedBodyStatement,
+    scopes: &TypeScopeStack<TypeFact>,
+) -> Option<(String, TypeFact)> {
+    if let Some(binding) = binding_type_fact(statement, scopes)
+        && (binding.1.source == "binding_annotation_v0"
+            || matches!(&parsed.kind, ParsedBodyStatementKind::Binding { value: Some(value), .. }
+                if arithmetic_operand_is_text(&value.canonical, scopes).is_some()))
+    {
+        return Some(binding);
+    }
+
+    parsed
+        .canonical_statement_authority
+        .iter()
+        .find_map(|fact| {
+            if fact.field == CanonicalStatementEventField::Binder
+                && let CanonicalStatementEventValue::Token { spelling, .. } = &fact.value
+            {
+                Some((
+                    spelling.clone(),
+                    TypeFact {
+                        type_text: String::new(),
+                        source: "unknown_binding_v0",
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+}
+
+pub(crate) fn body_text_addition_occurrences(program: &Program) -> Vec<DiagnosticOccurrence> {
+    fn collect(program: &Program, items: &[Item], out: &mut Vec<DiagnosticOccurrence>) {
+        for item in items {
+            match item {
+                Item::Task(task) => out.extend(task_text_addition_occurrences(program, task)),
+                Item::App(app) => collect(program, &app.items, out),
+                _ => {}
+            }
+        }
+    }
+
+    let mut occurrences = Vec::new();
+    for file in &program.files {
+        collect(program, &file.items, &mut occurrences);
+    }
+    occurrences
+}
+
+pub(crate) fn task_text_addition_occurrences(
+    program: &Program,
+    task: &Task,
+) -> Vec<DiagnosticOccurrence> {
+    let mut occurrences = Vec::new();
+    walk_task_types(program, task, true, |statement, parsed, scopes| {
+        if statement.status == "unsupported_v0" {
+            return;
+        }
+        let roots = if !parsed.canonical_extra_occurrences.is_empty() {
+            parsed.canonical_extra_occurrences.as_slice()
+        } else {
+            match &parsed.kind {
+                ParsedBodyStatementKind::Return(value) => std::slice::from_ref(value),
+                ParsedBodyStatementKind::Binding { value, .. } => value.as_slice(),
+                ParsedBodyStatementKind::Other { expressions } => expressions.as_slice(),
+            }
+        };
+        for root in roots {
+            collect_text_additions(&root.canonical, scopes, &mut occurrences);
+        }
+    });
+    occurrences
+}
+
+fn arithmetic_operand_is_text(
+    expression: &CanonicalExpression,
+    scopes: &TypeScopeStack<TypeFact>,
+) -> Option<bool> {
+    if expression.completion != CanonicalCompletionEvent::Complete {
+        return None;
+    }
+    match &expression.kind {
+        CanonicalExpressionKind::TextLiteral(_) => Some(true),
+        CanonicalExpressionKind::IntLiteral(_)
+        | CanonicalExpressionKind::UIntLiteral(_)
+        | CanonicalExpressionKind::BoolLiteral(_) => Some(false),
+        CanonicalExpressionKind::Identifier(name) => {
+            let fact = scopes.lookup(name)?;
+            (!fact.type_text.is_empty()).then_some(fact.type_text == "Text")
+        }
+        CanonicalExpressionKind::Group(inner) => arithmetic_operand_is_text(inner, scopes),
+        _ => None,
+    }
+}
+
+fn collect_text_additions(
+    expression: &CanonicalExpression,
+    scopes: &TypeScopeStack<TypeFact>,
+    occurrences: &mut Vec<DiagnosticOccurrence>,
+) {
+    use CanonicalExpressionKind as Kind;
+    if expression.completion != CanonicalCompletionEvent::Complete {
+        return;
+    }
+    if let Kind::Binary {
+        operator: ParsedBinaryOperator::Add,
+        left,
+        right,
+    } = &expression.kind
+    {
+        let operand_hint = match (
+            arithmetic_operand_is_text(left, scopes),
+            arithmetic_operand_is_text(right, scopes),
+        ) {
+            (Some(true), Some(true)) => Some("Both operands have type `Text`."),
+            (Some(true), Some(false)) => Some("The left operand has type `Text`."),
+            (Some(false), Some(true)) => Some("The right operand has type `Text`."),
+            _ => None,
+        };
+        if let Some(hint) = operand_hint {
+            let diagnostic = Diagnostic::error(
+                DiagnosticCode::TEXT_OPERAND_TO_INTEGER_ADDITION,
+                format!("Integer `+` requires integer operands. {hint}"),
+                Some(expression.range.start.clone()),
+            )
+            .with_help("Supply integer operands to `+`.");
+            occurrences.push(
+                DiagnosticOccurrence::registered_cause(
+                    crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(194),
+                    diagnostic,
+                    format!("body-expression:{}", expression.node_id.as_str()),
+                    vec!["operator=add".to_string(), "actual_type=Text".to_string()],
+                )
+                .expect("body addition diagnostic cause must be registered"),
+            );
+        }
+    }
+    let mut visit = |child| collect_text_additions(child, scopes, occurrences);
+    match &expression.kind {
+        Kind::Field { base, .. } | Kind::ElementPlace { base, .. } => visit(base),
+        Kind::Permission { value, .. } | Kind::Try { value, .. } | Kind::Group(value) => {
+            visit(value)
+        }
+        Kind::Binary { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Kind::Call { callee, arguments } => {
+            visit(callee);
+            arguments.iter().for_each(&mut visit);
+        }
+        Kind::ListLiteral(elements) => elements.iter().for_each(&mut visit),
+        Kind::RecordLiteral { fields, .. } => fields.iter().for_each(|(_, value)| visit(value)),
+        _ => {}
+    }
 }
 
 fn initial_task_type_environment(task: &Task) -> BTreeMap<String, TypeFact> {
