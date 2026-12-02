@@ -2,7 +2,7 @@
 
 Date: 2026-11-29
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending a separate go signal.
+Status: ACTIVE — Item A completed in PR #97.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
 Independent pre-issuance review: ACCEPT by a fresh architect-reviewer for
@@ -21,11 +21,19 @@ Make the approved `hum run --format json-failure-evidence` contract available to
 
 ## Item A — sole implementation increment
 
-Status: unauthorized. Item A is a WO32-local implementation increment. No global session letter is assigned. Session AR remains reserved.
+Status: completed. Item A is a WO32-local implementation increment. No global session letter is assigned. Session AR remains reserved.
 
 Adopt only the reviewed changes in `README.md`, `docs/LANGUAGE_REFERENCE.md`, `src/ast.rs`, `src/main.rs`, `src/run.rs`, and `tests/cli_wo29_trust_locality.rs`. The run-only opt-in, help, invalid run-format guidance, and public documentation must agree. The existing Session AA usage assertion must still pass.
 
 Keep grant and locality rules, opened-file identity checks, read and byte-limit semantics, the existing authority event schema, exit mapping, diagnostics outside run-format guidance, and other commands out of scope. Defer recovery syntax, broader failure projection, default JSON expansion, CI policy changes, and unrelated Work Order items.
+
+Item A completed in PR #97, merged as
+`4a0e70b9a740892812d8469da58bbe0c6ff86d19` with reviewed and tested tree
+`7e7d2c81ca3e3cc33d93616c6b56c64d36d983f7`. PR Full 46368322404/1
+passed on Windows and Ubuntu for integration `bee9edde1e42365c6716101e69e7a5da1c6e393c`.
+Hum required validation
+passed from GitHub Actions App 15368. Automatic main CI 46543543734/1
+passed on Windows and Ubuntu on the merged commit.
 
 ### Acceptance
 
@@ -44,8 +52,10 @@ Ocean approved this public CLI contract on the exact reviewed tree above. The in
 ## Current authorization gate
 
 Ocean authorized preparation of this issuance-only rotation on 2026-11-29
-after independent pre-issuance acceptance. Item A requires a separate go
-signal after the issuance lands. Stop if the base, predecessor, approved
+after independent pre-issuance acceptance. Item A required a separate go
+signal after the issuance landed. Stop if the base, predecessor, approved
 patch, or evidence drifts. Commit, publication, hosted dispatch, merge,
 and implementation each remain outside issuance-preparation authority.
+
+Item A is complete. WO32 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
