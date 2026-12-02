@@ -1,7 +1,6 @@
 # Hum Work Order 32 — opt-in JSON failure evidence for `hum run`
 
 Date: 2026-11-29
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #97.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
