@@ -414,7 +414,7 @@ fn run() -> Result<ExitCode, String> {
                             .map(|_| ())
                         }
                     };
-                    return match result {
+                    return Ok(match result {
                         Ok(_) => run::RunReport {
                             outcome: run::RunOutcome::AppSuccess,
                             app_failure: None,
@@ -427,9 +427,9 @@ fn run() -> Result<ExitCode, String> {
                             diagnostics: Vec::new(),
                             authority_events: Vec::new(),
                         },
-                    };
+                    });
                 }
-                run::run_program_with_occurrences_and_adapters(
+                run::run_cli_program_with_adapters(
                     program,
                     occurrences,
                     entry,
@@ -437,6 +437,7 @@ fn run() -> Result<ExitCode, String> {
                     grant_policy,
                     &mut output_adapter,
                     &mut replay_adapter,
+                    !options.run_native && entry.is_none(),
                 )
             },
         )?;
@@ -550,6 +551,17 @@ fn run() -> Result<ExitCode, String> {
                 .map_err(|error| format!("diagnostic invariant failure: {error:?}"))?;
             diagnostics.push(diagnostic);
         }
+    }
+    if options.command == "check"
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        let occurrences = type_check::body_text_addition_occurrences(&program);
+        diagnostics.extend(project_owned_occurrences(
+            occurrences,
+            &mut diagnostic_occurrences,
+        )?);
     }
     let has_errors = diagnostics
         .iter()
@@ -1226,7 +1238,7 @@ where
         &operator_grant::OperatorGrantPolicy,
         Option<&app_entry::CanonicalNativeLayout<'_>>,
         Option<&native_program::NativeProgramFeature>,
-    ) -> run::RunReport,
+    ) -> Result<run::RunReport, Vec<DiagnosticOccurrence>>,
 {
     let LoadedProgram {
         program,
@@ -1464,7 +1476,7 @@ where
 
     let runtime_occurrences =
         runtime_diagnostic_occurrences(&program, &diagnostics, &diagnostic_occurrences)?;
-    let report = invoke_runner(
+    let completion = invoke_runner(
         &program,
         &diagnostics,
         &runtime_occurrences,
@@ -1476,8 +1488,15 @@ where
             .and_then(|analysis| analysis.layout.as_ref()),
         native_feature.as_ref(),
     );
+    let disposition = match completion {
+        Ok(report) => RunCommandDisposition::Executed(report),
+        Err(occurrences) => RunCommandDisposition::SelectedDiagnostics {
+            diagnostics: project_owned_occurrences(occurrences, &mut diagnostic_occurrences)?,
+            exit_code: 1,
+        },
+    };
     Ok(RunCommandExecution {
-        disposition: RunCommandDisposition::Executed(report),
+        disposition,
         diagnostics,
         diagnostic_occurrences,
         reanalyzable_projections,
@@ -1485,6 +1504,22 @@ where
         timings,
         total,
     })
+}
+
+fn project_owned_occurrences(
+    occurrences: Vec<DiagnosticOccurrence>,
+    authority: &mut DiagnosticOccurrenceSet,
+) -> Result<Vec<Diagnostic>, String> {
+    occurrences
+        .into_iter()
+        .map(|occurrence| {
+            let diagnostic = occurrence.diagnostic().clone();
+            authority
+                .insert_owned(occurrence)
+                .map_err(|error| format!("diagnostic invariant failure: {error:?}"))?;
+            Ok(diagnostic)
+        })
+        .collect()
 }
 
 pub(crate) fn native_admission_requested(native: bool) -> bool {
@@ -1565,17 +1600,9 @@ fn render_run_command_execution(execution: RunCommandExecution, show_timings: bo
 /// payload is the JSON envelope. Diagnostics, timings, and locality evidence
 /// lines still go to stderr.
 ///
-/// WO29 Slice A integration note: program capture comes from Leaf C's
-/// `run::run_command_capture_json`, signature (frozen contract):
-/// `pub(crate) fn run_command_capture_json(program: &Program, diagnostics:
-/// &[Diagnostic], occurrences: &DiagnosticOccurrenceSet, entry: Option<&str>,
-/// raw_args: &[OsString], grant_policy: &OperatorGrantPolicy, replay_ticks:
-/// &[i64], native_layout: Option<&app_entry::CanonicalNativeLayout<'_>>,
-/// native_feature: Option<&native_program::NativeProgramFeature>) ->
-/// (ExitCode, Vec<u8>, RunReport)`.
-/// The returned `ExitCode` is intentionally ignored here: `outcome` and
-/// `exit_code` derive from the same `RunOutcome` mapping as the human-mode
-/// renderer so the two modes can never disagree.
+/// The CLI admission refusal uses the static disposition. For completed runs,
+/// `outcome` and `exit_code` derive from the same `RunOutcome` mapping used
+/// by the human-mode renderer.
 fn execute_run_command_json(
     options: &CliOptions,
     loaded: LoadedProgram,
@@ -1595,7 +1622,7 @@ fn execute_run_command_json(
          grant_policy,
          native_layout,
          native_feature| {
-            let (_exit_code, bytes, report) = run::run_command_capture_json(
+            let (_exit_code, bytes, report) = run::run_cli_command_capture_json(
                 program,
                 diagnostics,
                 occurrences,
@@ -1605,7 +1632,8 @@ fn execute_run_command_json(
                 &options.run_replay_ticks,
                 native_layout,
                 native_feature,
-            );
+                !options.run_native && entry.is_none(),
+            )?;
             let failure = if options.run_format == RunFormat::JsonFailureEvidence {
                 report
                     .app_failure
@@ -1615,7 +1643,7 @@ fn execute_run_command_json(
                 None
             };
             captured = Some((bytes, failure));
-            report
+            Ok(report)
         },
     )?;
     let RunCommandExecution {
@@ -4983,7 +5011,7 @@ mod tests {
             &grant_policy,
             |program, _, occurrences, entry, raw_args, grant_policy, _, _| {
                 passed_authority = Some(occurrences.clone());
-                crate::run::run_program_with_occurrences_and_test_adapters(
+                Ok(crate::run::run_program_with_occurrences_and_test_adapters(
                     program,
                     occurrences,
                     entry,
@@ -4993,7 +5021,7 @@ mod tests {
                     &mut replay,
                     &mut file_locality,
                     &mut file,
-                )
+                ))
             },
         )
         .expect("real command runtime authority composition");

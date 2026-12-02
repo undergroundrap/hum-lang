@@ -651,6 +651,7 @@ pub(crate) fn run_program_with_adapters(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn run_program_with_occurrences_and_adapters(
     program: &Program,
     diagnostic_occurrences: &DiagnosticOccurrenceSet,
@@ -660,9 +661,33 @@ pub(crate) fn run_program_with_occurrences_and_adapters(
     output_adapter: &mut dyn OutputAdapter,
     replay_adapter: &mut dyn ReplayAdapter,
 ) -> RunReport {
+    run_cli_program_with_adapters(
+        program,
+        diagnostic_occurrences,
+        entry,
+        raw_args,
+        grant_policy,
+        output_adapter,
+        replay_adapter,
+        false,
+    )
+    .expect("standalone CLI admission is disabled")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cli_program_with_adapters(
+    program: &Program,
+    diagnostic_occurrences: &DiagnosticOccurrenceSet,
+    entry: Option<&str>,
+    raw_args: &[OsString],
+    grant_policy: &OperatorGrantPolicy,
+    output_adapter: &mut dyn OutputAdapter,
+    replay_adapter: &mut dyn ReplayAdapter,
+    check_standalone_addition: bool,
+) -> Result<RunReport, Vec<DiagnosticOccurrence>> {
     let mut file_adapter = HostFileReadAdapter;
     let mut locality_adapter = HostFileLocalityAdapter;
-    run_program_with_occurrences_and_file_adapters(
+    run_program_with_admission(
         program,
         diagnostic_occurrences,
         entry,
@@ -674,6 +699,7 @@ pub(crate) fn run_program_with_occurrences_and_adapters(
             file_locality: &mut locality_adapter,
             file: &mut file_adapter,
         },
+        check_standalone_addition,
     )
 }
 
@@ -701,9 +727,8 @@ impl OutputAdapter for CapturedProgramOutput {
 ///
 /// The native dispatch mirrors the human-mode closure in `main.rs` exactly
 /// (same feature match, same lineage check, same synthetic `RunReport`
-/// shape) so the two modes cannot disagree. Replay ticks are not an input of
-/// this frozen-contract helper, so the interpreted path runs with an empty
-/// tick sequence.
+/// shape) so the two modes cannot disagree.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_command_capture_json(
     program: &Program,
@@ -716,6 +741,34 @@ pub(crate) fn run_command_capture_json(
     native_layout: Option<&app_entry::CanonicalNativeLayout<'_>>,
     native_feature: Option<&native_program::NativeProgramFeature>,
 ) -> (ExitCode, Vec<u8>, RunReport) {
+    run_cli_command_capture_json(
+        program,
+        diagnostics,
+        occurrences,
+        entry,
+        raw_args,
+        grant_policy,
+        replay_ticks,
+        native_layout,
+        native_feature,
+        false,
+    )
+    .expect("standalone CLI admission is disabled")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cli_command_capture_json(
+    program: &Program,
+    diagnostics: &[Diagnostic],
+    occurrences: &DiagnosticOccurrenceSet,
+    entry: Option<&str>,
+    raw_args: &[OsString],
+    grant_policy: &OperatorGrantPolicy,
+    replay_ticks: &[i64],
+    native_layout: Option<&app_entry::CanonicalNativeLayout<'_>>,
+    native_feature: Option<&native_program::NativeProgramFeature>,
+    check_standalone_addition: bool,
+) -> Result<(ExitCode, Vec<u8>, RunReport), Vec<DiagnosticOccurrence>> {
     let mut captured = CapturedProgramOutput::default();
     if let (Some(layout), Some(feature)) = (native_layout, native_feature) {
         let result = match feature {
@@ -771,13 +824,13 @@ pub(crate) fn run_command_capture_json(
             | RunOutcome::NativeFailure(_) => ExitCode::from(1),
             RunOutcome::PreflightRejected | RunOutcome::Trap(_) => ExitCode::from(2),
         };
-        return (exit_code, captured.bytes, report);
+        return Ok((exit_code, captured.bytes, report));
     }
     // The supplied replay ticks are honored in JSON mode exactly as in
     // human mode: the capture path must not silently substitute an empty
     // sequence.
     let mut replay = RunnerReplayAdapter::new(replay_ticks.to_vec());
-    let report = run_program_with_occurrences_and_adapters(
+    let report = run_cli_program_with_adapters(
         program,
         occurrences,
         entry,
@@ -785,7 +838,8 @@ pub(crate) fn run_command_capture_json(
         grant_policy,
         &mut captured,
         &mut replay,
-    );
+        check_standalone_addition,
+    )?;
     // Mirrors main.rs `run_outcome_exit_code` so the ignored-here ExitCode
     // can never disagree with the human-mode renderer.
     let exit_code = match &report.outcome {
@@ -796,7 +850,7 @@ pub(crate) fn run_command_capture_json(
         | RunOutcome::NativeFailure(_) => ExitCode::from(1),
         RunOutcome::PreflightRejected | RunOutcome::Trap(_) => ExitCode::from(2),
     };
-    (exit_code, captured.bytes, report)
+    Ok((exit_code, captured.bytes, report))
 }
 
 #[cfg(test)]
@@ -856,6 +910,7 @@ pub(crate) fn run_program_with_file_adapters(
     )
 }
 
+#[cfg(test)]
 fn run_program_with_occurrences_and_file_adapters(
     program: &Program,
     diagnostic_occurrences: &DiagnosticOccurrenceSet,
@@ -864,6 +919,27 @@ fn run_program_with_occurrences_and_file_adapters(
     grant_policy: &OperatorGrantPolicy,
     adapters: RunAdapters<'_>,
 ) -> RunReport {
+    run_program_with_admission(
+        program,
+        diagnostic_occurrences,
+        entry,
+        raw_args,
+        grant_policy,
+        adapters,
+        false,
+    )
+    .expect("standalone CLI admission is disabled")
+}
+
+fn run_program_with_admission(
+    program: &Program,
+    diagnostic_occurrences: &DiagnosticOccurrenceSet,
+    entry: Option<&str>,
+    raw_args: &[OsString],
+    grant_policy: &OperatorGrantPolicy,
+    adapters: RunAdapters<'_>,
+    check_standalone_addition: bool,
+) -> Result<RunReport, Vec<DiagnosticOccurrence>> {
     let output_policies = output_policy_map(capability_root::output_policy_facts(program));
     let replay_policies = replay_policy_map(capability_root::replay_policy_facts(program));
     let file_policies = file_policy_map(capability_root::file_policy_facts(program));
@@ -873,12 +949,12 @@ fn run_program_with_occurrences_and_file_adapters(
         match DiagnosticOccurrenceCollector::from_authority(diagnostic_occurrences) {
             Ok(collector) => collector,
             Err(error) => {
-                return RunReport {
+                return Ok(RunReport {
                     outcome: RunOutcome::Trap(format!("diagnostic invariant failure: {error:?}")),
                     app_failure: None,
                     diagnostics: Vec::new(),
                     authority_events: Vec::new(),
-                };
+                });
             }
         };
     let interpreter = Interpreter {
@@ -914,33 +990,42 @@ fn run_program_with_occurrences_and_file_adapters(
         authority_events: RefCell::new(Vec::new()),
     };
     let mut app_failure = None;
-    let outcome = match interpreter.run(entry, raw_args) {
-        Ok((TaskResult::Returned(value), false)) => match display_value(&value) {
-            Ok(display) => RunOutcome::Success(display),
-            Err(message) => RunOutcome::Trap(message),
-        },
-        Ok((TaskResult::Returned(Value::Unit), true)) => RunOutcome::AppSuccess,
-        Ok((TaskResult::Returned(_), true)) => RunOutcome::Trap(
+    let outcome = match interpreter.run(entry, raw_args, check_standalone_addition) {
+        Ok(InterpreterCompletion::StandaloneRejected(occurrences)) => return Err(occurrences),
+        Ok(InterpreterCompletion::Executed(TaskResult::Returned(value), false)) => {
+            match display_value(&value) {
+                Ok(display) => RunOutcome::Success(display),
+                Err(message) => RunOutcome::Trap(message),
+            }
+        }
+        Ok(InterpreterCompletion::Executed(TaskResult::Returned(Value::Unit), true)) => {
+            RunOutcome::AppSuccess
+        }
+        Ok(InterpreterCompletion::Executed(TaskResult::Returned(_), true)) => RunOutcome::Trap(
             "app start returned a non-Unit value after static checking".to_string(),
         ),
-        Ok((TaskResult::Failed(value), false)) => RunOutcome::Failure(value.render()),
-        Ok((TaskResult::Failed(value), true)) => {
+        Ok(InterpreterCompletion::Executed(TaskResult::Failed(value), false)) => {
+            RunOutcome::Failure(value.render())
+        }
+        Ok(InterpreterCompletion::Executed(TaskResult::Failed(value), true)) => {
             let rendered = value.render();
             app_failure = Some(value);
             RunOutcome::AppFailure(rendered)
         }
-        Ok((TaskResult::ContractViolation, _)) => RunOutcome::ContractViolation,
+        Ok(InterpreterCompletion::Executed(TaskResult::ContractViolation, _)) => {
+            RunOutcome::ContractViolation
+        }
         Err(message) if message == DIAGNOSTIC_PREFLIGHT_REJECTED => RunOutcome::PreflightRejected,
         Err(message) => RunOutcome::Trap(message),
     };
     let diagnostics = interpreter.diagnostics.into_inner();
     let authority_events = interpreter.authority_events.into_inner();
-    RunReport {
+    Ok(RunReport {
         outcome,
         app_failure,
         diagnostics,
         authority_events,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1834,12 +1919,18 @@ enum ContractKind {
     Ensures,
 }
 
+enum InterpreterCompletion {
+    Executed(TaskResult, bool),
+    StandaloneRejected(Vec<DiagnosticOccurrence>),
+}
+
 impl<'program, 'output> Interpreter<'program, 'output> {
     fn run(
         &self,
         entry: Option<&str>,
         raw_args: &[OsString],
-    ) -> Result<(TaskResult, bool), String> {
+        check_standalone_addition: bool,
+    ) -> Result<InterpreterCompletion, String> {
         let (task, app_mode) = self.entry_task(entry)?;
         if self.emit_exact_occurrences(
             crate::path_boundary::diagnostic_occurrence_set(self.program)
@@ -1889,8 +1980,14 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             ));
         }
         let args = self.parse_args(task, raw_args, app_mode)?;
+        if check_standalone_addition && entry.is_none() && !app_mode {
+            let occurrences = type_check::task_text_addition_occurrences(self.program, task);
+            if !occurrences.is_empty() {
+                return Ok(InterpreterCompletion::StandaloneRejected(occurrences));
+            }
+        }
         self.execute_task(task, args)
-            .map(|result| (result, app_mode))
+            .map(|result| InterpreterCompletion::Executed(result, app_mode))
     }
 
     fn emit_occurrence(
@@ -5965,6 +6062,28 @@ pub(crate) mod tests {
     };
     #[cfg(windows)]
     use super::{Value, parse_arg};
+
+    #[test]
+    fn h0646_direct_library_run_keeps_legacy_text_addition_trap() {
+        let program = fixture_program(
+            "original.hum",
+            r#"task render_issue() -> Text {
+  does:
+    let prefix: Text = "error="
+    let field: Text = "hostname"
+    return prefix + field
+}
+"#,
+        );
+        let report = run_program(&program, None, &[]);
+        assert_eq!(
+            report.outcome,
+            RunOutcome::Trap("expected Int value, got Text".to_string())
+        );
+        assert!(report.diagnostics.is_empty());
+        assert!(report.authority_events.is_empty());
+        assert!(report.app_failure.is_none());
+    }
 
     #[test]
     fn patch1_entry_selection_preserves_modes_and_errors() {

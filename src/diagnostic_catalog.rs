@@ -1851,6 +1851,15 @@ diagnostic_causes!(
         "full_type_check",
         "statement_type_relationship",
         "statement_type_route"
+    ),
+    (
+        194,
+        "text_operand_to_integer_addition_v0",
+        TEXT_OPERAND_TO_INTEGER_ADDITION,
+        "front_end_semantics",
+        "type_check",
+        "type_relationship",
+        "type_diagnostic_route"
     )
 );
 
@@ -2191,6 +2200,7 @@ const fn historical_public_ordinal(key: DiagnosticCodeKey) -> u16 {
         99 => 99,
         100 => 100,
         101 => 101,
+        102 => 102,
         _ => u16::MAX,
     }
 }
@@ -3032,6 +3042,15 @@ diagnostic_code_allocations!(
         FRONT_END_SEMANTICS,
         "front_end_semantics",
         "full_type_check"
+    ),
+    (
+        102,
+        TEXT_OPERAND_TO_INTEGER_ADDITION,
+        "H0646",
+        "text operand to integer addition",
+        FRONT_END_SEMANTICS,
+        "front_end_semantics",
+        "type_check"
     ),
     (
         60,
@@ -3905,6 +3924,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         default_severity: Severity::Warning,
         explanation: "The full-type report could not check the field type for this initializer. The default app run preflight blocks the program on this unchecked initializer.",
         repair: "Use an initializer the full-type checker can check, such as assigning an already-typed record.",
+    },
+    DiagnosticInfo {
+        code: DiagnosticCode::TEXT_OPERAND_TO_INTEGER_ADDITION,
+        default_severity: Severity::Error,
+        explanation: "A statically known `Text` operand reaches integer `+` in a task body.",
+        repair: "Supply integer operands to `+`.",
     },
 ];
 
@@ -4927,12 +4952,12 @@ mod tests {
     #[test]
     fn canonical_registry_and_checked_projections_are_valid() {
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 99);
+        assert_eq!(summary.active_codes, 100);
         assert_eq!(summary.retired_codes, 3);
         assert_eq!(summary.reserved_families, 3);
         assert_eq!(validate_static_registry(), Ok(summary));
         validate_checked_documents(&checked_documents()).expect("checked documents");
-        assert_eq!(DIAGNOSTIC_CAUSES.len(), 193);
+        assert_eq!(DIAGNOSTIC_CAUSES.len(), 194);
         assert_eq!(DIAGNOSTIC_PRECEDENCE.len(), 9);
         for dominant in super::H090_CAUSES {
             for suppressed in super::H1401_CAUSES.iter().chain(super::H1402_CAUSES.iter()) {
@@ -4966,6 +4991,23 @@ mod tests {
     }
 
     #[test]
+    fn text_addition_catalog_allocation_is_exact() {
+        let info = find("H0646").expect("H0646 catalog row");
+        assert_eq!(info.code, DiagnosticCode::TEXT_OPERAND_TO_INTEGER_ADDITION);
+        assert_eq!(info.default_severity, crate::diagnostic::Severity::Error);
+        let allocation = super::allocation(info.code.key());
+        assert_eq!(allocation.public_ordinal, 102);
+        assert_eq!(allocation.semantic_owner, "front_end_semantics");
+        assert_eq!(allocation.owning_stage, "type_check");
+        let cause = super::diagnostic_cause(info.code, "text_operand_to_integer_addition_v0")
+            .expect("producer-owned H0646 cause");
+        assert_eq!(cause.key.ordinal(), 194);
+        assert_eq!(cause.origin_kind, "type_relationship");
+        assert_eq!(cause.route_kind, "type_diagnostic_route");
+        assert!(!cause.emitter_default);
+    }
+
+    #[test]
     fn unsupported_native_feature_catalog_projection_is_exact() {
         let info = find("H0635").expect("H0635 catalog row");
         assert_eq!(
@@ -4989,7 +5031,7 @@ mod tests {
         assert!(causes.iter().all(|cause| {
             cause.semantic_owner == "native_program" && cause.owning_stage == "native_admission"
         }));
-        assert_eq!(all().len(), 102);
+        assert_eq!(all().len(), 103);
     }
 
     #[test]
@@ -5497,7 +5539,7 @@ mod tests {
         assert_eq!(cause.key.ordinal(), 192);
 
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 99);
+        assert_eq!(summary.active_codes, 100);
         assert_eq!(summary.retired_codes, 3);
     }
 

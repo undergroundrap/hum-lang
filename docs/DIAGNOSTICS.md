@@ -314,6 +314,7 @@ unallocated rather than implicitly free.
 | `H0643` | error | statement expression type mismatch | The full-type checker proved a statement's expression type does not match the type its position requires (return, fail, if/while header, let binding, or set place). This is a deeper proof than the type_check stage's source-visible checks; H0606 covers only the trivial return-type case detected by type_check. |
 | `H0644` | warning | unsupported else form | `hum check` reports a `} else {` statement that `hum run` does not support. |
 | `H0645` | warning | unchecked record field initializer | `hum check` reports a field whose type could not be checked when that initializer blocks the default app run. |
+| `H0646` | error | text operand to integer addition | An operand to integer `+` in a task body is statically known to be `Text`. Supply integer operands. |
 
 Note: `TextSplitError.SepEmpty` is not a checker diagnostic and holds no H-code.
 It is a runtime typed failure variant raised when a computed (non-literal)
