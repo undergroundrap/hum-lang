@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending a separate go signal.
+Status: ACTIVE — Item A completed in PR #100.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
 The scratch increment received independent ACCEPT at SHA-256
@@ -123,8 +123,16 @@ raw streams.
 
 ## Current authorization gate
 
-Ocean authorized preparation of this issuance candidate only. Item A needs
-a separate go signal after issuance. Review this exact rotation before the
-separate commit and publication gates. Stop if the base, predecessor, approved
-scope, or evidence drifts.
+Item A shipped in PR #100.
+Merge commit `eeadfe97ae5c7f0165ac3ca9430e8e61eba7c0d8` matches reviewed tree
+`aba452c401bde9dd94246d97cfcf0804be48d9f9`.
+
+PR Full 46835022911/1 passed on Windows and Ubuntu for integration
+`dcaa9f086b27ea19589b935a0663010679600ec6`. Ubuntu's exhaustive canonical
+seal and Hum required validation passed. The required check came from
+GitHub Actions App `15368`.
+Automatic main CI 46956649172/1 passed on Windows and Ubuntu on the
+merged commit.
+
+Item A is complete. WO33 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
