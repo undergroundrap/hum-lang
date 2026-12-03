@@ -1,7 +1,6 @@
 # Hum Work Order 33 — reject Text operands to integer addition
 
 Date: 2026-12-01
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #100.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
