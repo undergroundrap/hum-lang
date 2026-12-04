@@ -897,6 +897,14 @@ Plain and JSON `hum check` report H0646 once for each task-body integer
 to the start of the binary expression and identifies the offending operand
 or operands.
 
+Plain and JSON `hum check` also report H0801 for a checked use-after-move
+in a single source file when a top-level task binds the result of a direct
+task call that consumes its parameter, then returns that same parameter.
+This check covers the straight-line call and return form. A successful
+`hum check` leaves ownership unestablished for code outside this scope or
+when prerequisite analysis is unavailable. `hum ownership-check` reports
+its analysis status separately.
+
 See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ## Semantic Graph
