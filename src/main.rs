@@ -563,6 +563,18 @@ fn run() -> Result<ExitCode, String> {
             &mut diagnostic_occurrences,
         )?);
     }
+    if options.command == "check"
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        && let ownership_check::ScopedUseAfterMove::Checked(occurrences) =
+            ownership_check::check_scoped_use_after_move(&program, &diagnostics)
+    {
+        diagnostics.extend(project_owned_occurrences(
+            occurrences,
+            &mut diagnostic_occurrences,
+        )?);
+    }
     let has_errors = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error);

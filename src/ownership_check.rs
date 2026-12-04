@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Item, ParamPermission, Program, Section};
+use crate::ast::{
+    CanonicalExpression, CanonicalExpressionKind, Item, Param, ParamPermission,
+    ParsedBlockRelationship, ParsedBodyStatement, ParsedBodyStatementKind, ParsedIdentifier,
+    Program, Section, Task,
+};
 use crate::callable;
 use crate::core_body::{self, BodyStatement};
 use crate::core_contract;
@@ -11,6 +15,9 @@ use crate::effect_check;
 use crate::element_place;
 use crate::field_place;
 use crate::graph::is_meaningful_line_text;
+use crate::resolve::{
+    self, CallableResolverSummaries, ResolveCallOccurrenceSummary, ResolveDefinitionSummary,
+};
 use crate::return_dependency::{self, ReturnDependency};
 use crate::version;
 use crate::writable_field_alias::{self, AliasAnalysis, AliasBinding, AliasIssueKind};
@@ -853,6 +860,244 @@ pub(crate) fn runtime_use_after_move_blockers(
     Ok(blockers)
 }
 
+pub(crate) enum ScopedUseAfterMove {
+    Inapplicable,
+    Unavailable,
+    Checked(Vec<DiagnosticOccurrence>),
+}
+
+struct ScopedMove<'program> {
+    item: &'program Item,
+    task: &'program Task,
+    transfer: &'program ParsedBodyStatement,
+    returned: &'program ParsedBodyStatement,
+    binder: &'program ParsedIdentifier,
+    call: &'program CanonicalExpression,
+    callee: &'program CanonicalExpression,
+    argument: &'program CanonicalExpression,
+    consumed: &'program CanonicalExpression,
+    value: &'program CanonicalExpression,
+}
+
+struct ScopedMoveBindings<'report> {
+    consumed: &'report ResolveDefinitionSummary,
+    returned: &'report ResolveDefinitionSummary,
+    callee: &'report ResolveDefinitionSummary,
+}
+
+struct CheckedScopedMove(Option<DiagnosticOccurrence>);
+
+pub(crate) fn check_scoped_use_after_move(
+    program: &Program,
+    diagnostics: &[Diagnostic],
+) -> ScopedUseAfterMove {
+    let [file] = program.files.as_slice() else {
+        return ScopedUseAfterMove::Inapplicable;
+    };
+    let candidates = file.items.iter().filter_map(ScopedMove::from_item);
+    let mut candidates = candidates.peekable();
+    if candidates.peek().is_none() {
+        return ScopedUseAfterMove::Inapplicable;
+    }
+
+    effect_check::with_effect_for_ownership(program, diagnostics, |effect| {
+        if effect.ownership_prerequisite_blocking_issues() > 0 {
+            return ScopedUseAfterMove::Unavailable;
+        }
+        let summaries = resolve::resolve_callable_summaries(program);
+        let calls = resolve::resolve_call_occurrence_summaries(program, &[]);
+        // Only the qualifying items need ownership rows. Preserve their source
+        // order and leave the whole-program report and runtime callers alone.
+        let mut occurrences = Vec::new();
+        for candidate in candidates {
+            let Some(checked) = candidate.check(program, &summaries, &calls) else {
+                return ScopedUseAfterMove::Unavailable;
+            };
+            occurrences.extend(checked.0);
+        }
+        ScopedUseAfterMove::Checked(occurrences)
+    })
+}
+
+impl<'program> ScopedMove<'program> {
+    fn from_item(item: &'program Item) -> Option<Self> {
+        let Item::Task(task) = item else { return None };
+        if !task.params.iter().any(is_scoped_move_parameter) {
+            return None;
+        }
+        let section = task
+            .sections
+            .iter()
+            .find(|section| section.name == "does")?;
+        let mut body = section.body_syntax.iter().flatten();
+        let (transfer, returned) = (body.next()?, body.next()?);
+        if body.next().is_some()
+            || [transfer, returned].iter().any(|statement| {
+                statement.block_relationship != ParsedBlockRelationship::None
+                    || statement.block_depth_before != 0
+                    || statement.block_depth_after != 0
+                    || statement.core_status == "unsupported_v0"
+            })
+        {
+            return None;
+        }
+        let ParsedBodyStatementKind::Binding {
+            mutable: false,
+            name: Some(binder),
+            value: Some(call),
+        } = &transfer.kind
+        else {
+            return None;
+        };
+        let ParsedBodyStatementKind::Return(value) = &returned.kind else {
+            return None;
+        };
+        let CanonicalExpressionKind::Call { callee, arguments } = &call.canonical.kind else {
+            return None;
+        };
+        let [argument] = arguments.as_slice() else {
+            return None;
+        };
+        let CanonicalExpressionKind::Permission {
+            permission: ParamPermission::Consume,
+            value: consumed,
+        } = &argument.kind
+        else {
+            return None;
+        };
+        let (
+            CanonicalExpressionKind::Identifier(_),
+            CanonicalExpressionKind::Identifier(consumed_name),
+            CanonicalExpressionKind::Identifier(returned_name),
+        ) = (&callee.kind, &consumed.kind, &value.canonical.kind)
+        else {
+            return None;
+        };
+        // Filter with the producer's root spelling convention. The resolver
+        // join below still has to prove the operand and return bindings.
+        let consumed_root = first_resource(consumed_name);
+        let returned_root = first_resource(returned_name);
+        if (returned_root != consumed_root && returned_root != first_resource(&binder.name))
+            || !task.params.iter().any(|param| {
+                is_scoped_move_parameter(param) && first_resource(&param.name) == consumed_root
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            item,
+            task,
+            transfer,
+            returned,
+            binder,
+            call: &call.canonical,
+            callee,
+            argument,
+            consumed,
+            value: &value.canonical,
+        })
+    }
+
+    fn bindings<'report>(
+        &self,
+        summaries: &'report CallableResolverSummaries<'_>,
+    ) -> Option<ScopedMoveBindings<'report>> {
+        let resolved_definition = |expression: &CanonicalExpression, kind| {
+            let reference = sole(summaries.references.iter().filter(|reference| {
+                reference.canonical_node_id.as_deref() == Some(expression.node_id.as_str())
+                    && reference.reference_kind == kind
+            }))?;
+            let definition = summaries.definitions.iter().find(|definition| {
+                Some(definition.id.as_str()) == reference.resolved_definition_id.as_deref()
+                    && Some(definition.semantic_identity.as_str())
+                        == reference.resolved_definition_semantic_identity.as_deref()
+            })?;
+            Some((reference, definition))
+        };
+        let (consumed_reference, consumed) = resolved_definition(self.consumed, "name_ref")?;
+        let (returned_reference, returned) = resolved_definition(self.value, "name_ref")?;
+        let (callee_reference, callee) = resolved_definition(self.callee, "callee_ref")?;
+        if consumed_reference.scope_id != consumed.scope_id
+            || returned_reference.scope_id != consumed.scope_id
+            || returned.scope_id != consumed.scope_id
+            || callee_reference.scope_id != consumed.scope_id
+            || callee.definition_kind != "task"
+            || consumed.definition_kind != "parameter"
+            || !self.task.params.iter().any(|param| {
+                consumed.source_span == portable_span(&param.span)
+                    && is_scoped_move_parameter(param)
+            })
+            || (returned.id != consumed.id
+                && (returned.definition_kind != "let_binding"
+                    || returned.source_span != portable_span(&self.binder.span)))
+        {
+            return None;
+        }
+        Some(ScopedMoveBindings {
+            consumed,
+            returned,
+            callee,
+        })
+    }
+
+    fn check(
+        &self,
+        program: &Program,
+        summaries: &CallableResolverSummaries<'_>,
+        calls: &[ResolveCallOccurrenceSummary],
+    ) -> Option<CheckedScopedMove> {
+        let bindings = self.bindings(summaries)?;
+        let owner = resolve::semantic_item_definition_identity_for(program, self.item);
+        let call = sole(calls.iter().filter(|call| {
+            call.owner_definition_id == owner
+                && call.target_definition_id == bindings.callee.semantic_identity
+                && call.statement_index() == 0
+                && call.canonical_call_node_id() == self.call.node_id.as_str()
+                && call.canonical_argument_node_ids() == [self.argument.node_id.as_str()]
+        }))?;
+        let argument = sole(call.identifier_uses())?;
+        let moved_root = first_resource(&bindings.consumed.name);
+        if !argument.consumed() || first_resource(argument.name()) != moved_root {
+            return None;
+        }
+        let rows =
+            check_item_with_resolver_calls(program, self.item, false, std::slice::from_ref(call))?;
+        let [transfer, returned] = rows.statements.as_slice() else {
+            return None;
+        };
+        if transfer.span != portable_span(&self.transfer.span)
+            || returned.span != portable_span(&self.returned.span)
+            || !transfer.status.starts_with("accepted_")
+            || is_unchecked_statement(returned)
+        {
+            return None;
+        }
+        if bindings.consumed.id != bindings.returned.id {
+            return returned
+                .status
+                .starts_with("accepted_")
+                .then_some(CheckedScopedMove(None));
+        }
+        let fact = returned.use_after_move.as_ref()?;
+        if returned.diagnostic_cause_key != Some(USE_AFTER_MOVE_CAUSE)
+            || fact.move_site != transfer.span
+            || fact.use_site != returned.span
+            || fact.moved_root != moved_root
+        {
+            return None;
+        }
+        Some(CheckedScopedMove(Some(
+            returned.diagnostic_occurrence.clone()?,
+        )))
+    }
+}
+
+fn is_scoped_move_parameter(param: &Param) -> bool {
+    param.permission_explicit
+        && param.permission == ParamPermission::Consume
+        && !is_linear_resource_type(&param.ty)
+}
+
 pub(crate) fn diagnostic_occurrence_set_from_source(
     program: &Program,
     diagnostics: &[Diagnostic],
@@ -993,12 +1238,21 @@ fn collect_items(program: &Program, items: &[Item], blocked: bool, out: &mut Vec
 }
 
 fn check_item(program: &Program, item: &Item, blocked: bool) -> Option<OwnershipItem> {
-    let item_identity = crate::resolve::semantic_item_identity_for(program, item);
     let owner_definition_id = crate::resolve::semantic_item_definition_identity_for(program, item);
     let resolver_calls = crate::resolve::resolve_call_occurrence_summaries(program, &[])
         .into_iter()
         .filter(|call| call.owner_definition_id == owner_definition_id)
         .collect::<Vec<_>>();
+    check_item_with_resolver_calls(program, item, blocked, &resolver_calls)
+}
+
+fn check_item_with_resolver_calls(
+    program: &Program,
+    item: &Item,
+    blocked: bool,
+    resolver_calls: &[ResolveCallOccurrenceSummary],
+) -> Option<OwnershipItem> {
+    let item_identity = crate::resolve::semantic_item_identity_for(program, item);
     let does = item_sections(item)
         .iter()
         .find(|section| section.name == "does")?;
@@ -1045,7 +1299,7 @@ fn check_item(program: &Program, item: &Item, blocked: bool) -> Option<Ownership
                 item.name(),
                 &body.statements,
                 &ownership_facts,
-                &resolver_calls,
+                resolver_calls,
             ),
         );
         apply_alias_diagnostics(
@@ -4370,6 +4624,182 @@ mod tests {
         check_item, ownership_check_has_errors, ownership_check_json, ownership_check_summary,
         ownership_check_text, runtime_use_after_move_blockers,
     };
+
+    // These two fixtures differ only in the returned binding.
+    const RENAMED_MOVE: &str = r#"module ownership_relabel
+
+type Ticket {
+  serial: Int
+}
+
+task relay_ticket(consume replacement: Ticket) -> Ticket {
+  does:
+    return replacement
+}
+
+task finish_ticket(consume incoming: Ticket) -> Ticket {
+  does:
+    let replacement: Ticket = relay_ticket(consume incoming)
+    return incoming
+}
+"#;
+
+    #[test]
+    fn scoped_h0801_uses_the_resolved_parameter_and_local_bindings() {
+        for (source, misuse) in [
+            (RENAMED_MOVE.to_string(), true),
+            (
+                RENAMED_MOVE.replace("return incoming", "return replacement"),
+                false,
+            ),
+        ] {
+            let program = parse_program("renamed.hum", &source);
+            let item = super::sole(
+                program.files[0]
+                    .items
+                    .iter()
+                    .filter_map(super::ScopedMove::from_item),
+            )
+            .expect("one syntactically qualifying task");
+            let summaries = crate::resolve::resolve_callable_summaries(&program);
+            let bindings = item.bindings(&summaries).expect("resolved move and return");
+            assert_eq!(bindings.consumed.definition_kind, "parameter");
+            assert_eq!(bindings.consumed.name, "incoming");
+            assert_eq!(
+                (
+                    bindings.consumed.source_span.line,
+                    bindings.consumed.source_span.column
+                ),
+                (12, 20)
+            );
+            if misuse {
+                assert_eq!(bindings.consumed.id, bindings.returned.id);
+                assert_eq!(
+                    bindings.consumed.semantic_identity,
+                    bindings.returned.semantic_identity
+                );
+            } else {
+                assert_ne!(bindings.consumed.id, bindings.returned.id);
+                assert_eq!(bindings.returned.definition_kind, "let_binding");
+                assert_eq!(bindings.returned.source_span.line, 14);
+                let callee_parameter =
+                    super::sole(summaries.definitions.iter().filter(|definition| {
+                        definition.definition_kind == "parameter"
+                            && definition.source_span.line == 7
+                    }))
+                    .expect("callee parameter");
+                assert_eq!(bindings.returned.name, callee_parameter.name);
+                assert_ne!(bindings.returned.id, callee_parameter.id);
+                assert_ne!(bindings.returned.scope_id, callee_parameter.scope_id);
+            }
+            let super::ScopedUseAfterMove::Checked(occurrences) =
+                super::check_scoped_use_after_move(&program, &[])
+            else {
+                panic!("the qualifying transfer must have been checked");
+            };
+            assert_eq!(occurrences.len(), usize::from(misuse));
+            if let Some(occurrence) = occurrences.first() {
+                assert_eq!(occurrence.owning_stage(), "ownership_check");
+                assert_eq!(occurrence.diagnostic().code, DiagnosticCode::USE_AFTER_MOVE);
+                assert_eq!(occurrence.cause_key(), super::USE_AFTER_MOVE_CAUSE);
+                let reachable = [crate::resolve::semantic_item_identity_for(
+                    &program, item.item,
+                )]
+                .into_iter()
+                .collect();
+                let run_blockers = runtime_use_after_move_blockers(&program, &reachable).unwrap();
+                assert_eq!(run_blockers.len(), 1);
+                assert_eq!(occurrence, run_blockers[0].occurrence());
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_h0801_keeps_unavailable_and_inapplicable_distinct() {
+        let sibling = r#"
+type Sample {
+  value: Int
+}
+
+task unchecked(input: Sample) -> Sample {
+  does:
+    let copy: Sample = Sample {
+      value: input.value
+    }
+    return copy
+}
+"#;
+        let source = format!("{RENAMED_MOVE}{sibling}");
+        let program = parse_program("blocked.hum", &source);
+        assert!(
+            program.files[0]
+                .items
+                .iter()
+                .any(|item| super::ScopedMove::from_item(item).is_some())
+        );
+        assert_eq!(
+            ownership_check_summary(&program, &[]).status,
+            "blocked_by_full_type_check_errors"
+        );
+        assert!(matches!(
+            super::check_scoped_use_after_move(&program, &[]),
+            super::ScopedUseAfterMove::Unavailable
+        ));
+
+        let unrelated = parse_program(
+            "unrelated.hum",
+            "task answer() -> Int {\n  does:\n    return 42\n}\n",
+        );
+        assert!(matches!(
+            super::check_scoped_use_after_move(&unrelated, &[]),
+            super::ScopedUseAfterMove::Inapplicable
+        ));
+    }
+
+    #[test]
+    fn scoped_h0801_emits_once_per_transfer_in_producer_order() {
+        let source = format!(
+            "{RENAMED_MOVE}{}",
+            r#"
+task return_spare(consume incoming: Ticket, spare: Ticket) -> Ticket {
+  does:
+    let replacement: Ticket = relay_ticket(consume incoming)
+    return spare
+}
+
+task finish_again(consume incoming: Ticket) -> Ticket {
+  does:
+    let replacement: Ticket = relay_ticket(consume incoming)
+    return incoming
+}
+"#
+        );
+        let program = parse_program("ordered.hum", &source);
+        let super::ScopedUseAfterMove::Checked(occurrences) =
+            super::check_scoped_use_after_move(&program, &[])
+        else {
+            panic!("the two qualifying transfers must have been checked");
+        };
+        let [first, second] = occurrences.as_slice() else {
+            panic!("expected exactly two scoped H0801 occurrences");
+        };
+        assert!(
+            first
+                .diagnostic()
+                .help
+                .as_deref()
+                .unwrap()
+                .contains("finish_ticket")
+        );
+        assert!(
+            second
+                .diagnostic()
+                .help
+                .as_deref()
+                .unwrap()
+                .contains("finish_again")
+        );
+    }
 
     #[test]
     fn runtime_h0801_blocker_carries_structured_producer_facts() {

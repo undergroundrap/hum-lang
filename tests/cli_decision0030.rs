@@ -1499,3 +1499,335 @@ fn cli_h0646_preserves_existing_errors_and_h0907_conflict() {
         "Both operands have type `Text`.",
     );
 }
+
+const H0801_RESERVATION: &str = r#"module reservation_use_after_move
+
+type Reservation {
+  id: Int
+  confirmed: Bool
+  outcome: Text
+}
+
+task hand_back(consume reservation: Reservation) -> Reservation {
+  why:
+    return ownership of the same reservation
+
+  does:
+    return reservation
+}
+
+task use_after_move(consume original: Reservation) -> Reservation {
+  why:
+    probe whether the original binding can be used after a transfer
+
+  does:
+    let returned: Reservation = hand_back(consume original)
+    return original
+}\n"#;
+const H0801_ROUND_TRIP: &str = r#"module reservation_return
+
+type Reservation {
+  id: Int
+  confirmed: Bool
+  outcome: Text
+}
+
+type ConfirmationTrace {
+  first_outcome: Text
+  second_outcome: Text
+  id: Int
+  confirmed: Bool
+}
+
+type ReservationError {
+  code: Text
+}
+
+task confirm(consume reservation: Reservation) -> Reservation {
+  why:
+    return ownership to the caller with the outcome of this attempt
+
+  does:
+    if reservation.confirmed {
+      set reservation.outcome = "AlreadyConfirmed"
+      return reservation
+    }
+    set reservation.confirmed = true
+    set reservation.outcome = "Confirmed"
+    return reservation
+}
+
+task round_trip() -> Result ConfirmationTrace, ReservationError {
+  why:
+    verify the same reservation can be read after a handled repeat refusal
+
+  fails when:
+    either outcome differs from the expected transition or the fixed ID or confirmed state is lost
+
+  allocates:
+    one reservation value and one scalar report, or a failure for a failed check
+
+  does:
+    let pending: Reservation = {id: 42, confirmed: false, outcome: ""}
+    let first: Reservation = confirm(consume pending)
+    let first_outcome: Text = first.outcome
+    if first_outcome != "Confirmed" {
+      fail ReservationError.unexpected_first_outcome
+    }
+
+    let returned: Reservation = confirm(consume first)
+    if returned.outcome != "AlreadyConfirmed" {
+      fail ReservationError.unexpected_second_outcome
+    }
+    if returned.id != 42 {
+      fail ReservationError.id_changed
+    }
+    if returned.confirmed == false {
+      fail ReservationError.confirmed_state_lost
+    }
+
+    return {first_outcome: first_outcome, second_outcome: returned.outcome, id: returned.id, confirmed: returned.confirmed}
+}\n"#;
+const H0801_RENAMED: &str = r#"module ownership_relabel
+
+type Ticket {
+  serial: Int
+}
+
+task relay_ticket(consume replacement: Ticket) -> Ticket {
+  does:
+    return replacement
+}
+
+task finish_ticket(consume incoming: Ticket) -> Ticket {
+  does:
+    let replacement: Ticket = relay_ticket(consume incoming)
+    return incoming
+}
+"#;
+const H0801_UNCHECKED_SIBLING: &str = r#"
+type Sample {
+  value: Int
+}
+
+task unchecked(input: Sample) -> Sample {
+  does:
+    let copy: Sample = Sample {
+      value: input.value
+    }
+    return copy
+}
+"#;
+
+fn run_h0801_fixture(
+    path: &Path,
+    entry: &str,
+    args: Option<&str>,
+    json: bool,
+) -> std::process::Output {
+    let mut cmd = Command::new(hum_binary());
+    cmd.arg("run");
+    if json {
+        cmd.arg("--format=json");
+    }
+    cmd.arg(path).args(["--entry", entry]);
+    if let Some(args) = args {
+        cmd.args(["--args", args]);
+    }
+    cmd.output().expect("run the fixture")
+}
+
+fn assert_h0801_matches_run(
+    path: &Path,
+    entry: &str,
+    args: &str,
+    binding: &str,
+    move_line: usize,
+    use_line: usize,
+) {
+    let (plain, report) = assert_check_pair(path, &["H0801"], H0907_FULL_STAGES);
+    let file = path.to_string_lossy().replace('\\', "/");
+    let message = format!("value `{binding}` was used after it was moved");
+    let help = format!(
+        "Fix task `{entry}`: `{binding}` moved at {file}:{move_line}:5; use it before that move or create a fresh owned value."
+    );
+    let diagnostic = format!("{file}:{use_line}:5: error[H0801]: {message}\n  help: {help}\n");
+    assert!(plain.ends_with(&diagnostic), "{plain}");
+    let row = check_json_error_rows(&report).next().unwrap();
+    assert!(row.contains(&format!("\"message\": {message:?},")), "{row}");
+    assert!(row.contains(&format!("\"help\": {help:?}")), "{row}");
+    assert!(
+        row.contains(&format!(
+            "\"span\": {{\"file\": {file:?}, \"line\": {use_line}, \"column\": 5}}"
+        )),
+        "{row}"
+    );
+
+    let human = run_h0801_fixture(path, entry, Some(args), false);
+    assert_eq!(human.status.code(), Some(2), "{human:?}");
+    assert!(human.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(human.stderr).unwrap(),
+        format!("{diagnostic}runtime trap: H0801 use after move\n")
+    );
+    let json = run_h0801_fixture(path, entry, Some(args), true);
+    assert_eq!(json.status.code(), Some(2), "{json:?}");
+    assert_eq!(json.stderr, diagnostic.as_bytes());
+    assert_eq!(
+        json.stdout,
+        br#"{"outcome":"trap","exit_code":2,"program_output_bytes":[],"authority_events":[]}
+"#
+    );
+}
+
+#[test]
+fn cli_h0801_reports_scoped_reservation_and_renamed_misuses() {
+    let reservation = write_cli_fixture("h0801_reservation", H0801_RESERVATION);
+    let reservation_args = r#"{id:42,confirmed:false,outcome:""}"#;
+    assert_h0801_matches_run(
+        &reservation,
+        "use_after_move",
+        reservation_args,
+        "original",
+        22,
+        23,
+    );
+    let reservation_matched = write_cli_fixture(
+        "h0801_reservation_matched",
+        &H0801_RESERVATION.replace("return original", "return returned"),
+    );
+    let (plain, report) = assert_check_pair(&reservation_matched, &[], H0907_FULL_STAGES);
+    assert!(!plain.contains("H0801") && !report.contains("H0801"));
+    let run = run_h0801_fixture(
+        &reservation_matched,
+        "use_after_move",
+        Some(reservation_args),
+        false,
+    );
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(run.stdout, b"{confirmed: false, id: 42, outcome: }\n");
+    assert!(run.stderr.is_empty());
+
+    let named = write_cli_fixture("h0801_renamed", H0801_RENAMED);
+    assert_h0801_matches_run(&named, "finish_ticket", "{serial: 42}", "incoming", 14, 15);
+    let matched = write_cli_fixture(
+        "h0801_renamed_matched",
+        &H0801_RENAMED.replace("return incoming", "return replacement"),
+    );
+    let (plain, report) = assert_check_pair(&matched, &[], H0907_FULL_STAGES);
+    assert!(!plain.contains("H0801") && !report.contains("H0801"));
+    let run = run_h0801_fixture(&matched, "finish_ticket", Some("{serial: 42}"), false);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(run.stdout, b"{serial: 42}\n");
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
+fn cli_h0801_leaves_unavailable_and_out_of_scope_ownership_on_existing_paths() {
+    let blocked = write_cli_fixture(
+        "h0801_blocked",
+        &format!("{H0801_RENAMED}{H0801_UNCHECKED_SIBLING}"),
+    );
+    let (plain, report) = assert_check_pair(&blocked, &[], H0907_FULL_STAGES);
+    assert!(!plain.contains("H0801") && !report.contains("H0801"));
+    let ownership = Command::new(hum_binary())
+        .args(["ownership-check", "--format=json"])
+        .arg(&blocked)
+        .output()
+        .expect("dedicated ownership check");
+    assert_eq!(ownership.status.code(), Some(1), "{ownership:?}");
+    let ownership = String::from_utf8(ownership.stdout).unwrap();
+    assert!(
+        ownership.contains(r#""status": "blocked_by_full_type_check_errors""#),
+        "{ownership}"
+    );
+    assert!(
+        ownership.contains(r#""status": "not_checked_blocked_by_prior_errors_v0""#),
+        "{ownership}"
+    );
+    let sibling =
+        H0801_UNCHECKED_SIBLING.replace("Sample {\n      value: input.value\n    }", "input");
+    let cleared = write_cli_fixture(
+        "h0801_upstream_cleared",
+        &format!("{H0801_RENAMED}{sibling}"),
+    );
+    assert_check_pair(&cleared, &["H0801"], H0907_FULL_STAGES);
+
+    let round_trip = write_cli_fixture("h0801_round_trip", H0801_ROUND_TRIP);
+    let (plain, report) = assert_check_pair(&round_trip, &[], H0907_FULL_STAGES);
+    assert!(!plain.contains("H0801") && !report.contains("H0801"));
+    let run = run_h0801_fixture(&round_trip, "round_trip", None, false);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(
+        run.stdout,
+        b"{confirmed: true, first_outcome: Confirmed, id: 42, second_outcome: AlreadyConfirmed}\n"
+    );
+    assert!(run.stderr.is_empty());
+
+    let branch = write_cli_fixture(
+        "h0801_branch",
+        &H0801_RENAMED.replace(
+            "    return incoming\n",
+            "    if true {\n      return incoming\n    }\n    return replacement\n",
+        ),
+    );
+    let (plain, report) = assert_check_pair(&branch, &[], H0907_FULL_STAGES);
+    assert!(!plain.contains("H0801") && !report.contains("H0801"));
+    let run = run_h0801_fixture(&branch, "finish_ticket", Some("{serial: 42}"), false);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains(":16:7: error[H0801]")
+    );
+
+    let misuse = write_cli_fixture("h0801_multi_misuse", H0801_RENAMED);
+    let sibling = write_cli_fixture(
+        "h0801_multi_sibling",
+        "task answer() -> Int {\n  does:\n    return 42\n}\n",
+    );
+    for json in [false, true] {
+        let checked = run_hum_check_multi(&[&misuse, &sibling], json);
+        assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+        assert!(!String::from_utf8(checked.stdout).unwrap().contains("H0801"));
+        assert!(!String::from_utf8(checked.stderr).unwrap().contains("H0801"));
+    }
+}
+
+#[test]
+fn cli_h0801_keeps_earlier_errors_ahead_of_the_ownership_projection() {
+    let early_type = "\ntask bad(title: Text) -> UInt {\n  does:\n    return title\n}\n";
+    let text_addition = format!("\n{H0646_ORIGINAL}");
+    let declared_app = h0907_declared_app();
+    for (code, blocked, cleared, stages) in [
+        (
+            "H0606",
+            early_type.to_string(),
+            early_type.replace("-> UInt", "-> Text"),
+            H0907_TYPE_STAGES,
+        ),
+        (
+            "H0907",
+            H0907_APP.split_once('\n').unwrap().1.to_string(),
+            declared_app.split_once('\n').unwrap().1.to_string(),
+            H0907_FULL_STAGES,
+        ),
+        (
+            "H0646",
+            text_addition.clone(),
+            text_addition.replace("return prefix + field", "return prefix"),
+            H0907_FULL_STAGES,
+        ),
+    ] {
+        let before = write_cli_fixture(
+            &format!("h0801_blocked_by_{code}"),
+            &format!("{H0801_RENAMED}{blocked}"),
+        );
+        assert_check_pair(&before, &[code], stages);
+        let after = write_cli_fixture(
+            &format!("h0801_cleared_{code}"),
+            &format!("{H0801_RENAMED}{cleared}"),
+        );
+        assert_check_pair(&after, &["H0801"], H0907_FULL_STAGES);
+    }
+}
