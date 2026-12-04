@@ -1,7 +1,6 @@
 # Hum Work Order 34 — report a checked use-after-move in hum check
 
 Date: 2026-12-03
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #103.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
