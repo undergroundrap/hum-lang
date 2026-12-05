@@ -876,7 +876,8 @@ struct ScopedMove<'program> {
     callee: &'program CanonicalExpression,
     argument: &'program CanonicalExpression,
     consumed: &'program CanonicalExpression,
-    value: &'program CanonicalExpression,
+    receiver: &'program CanonicalExpression,
+    field_return: bool,
 }
 
 struct ScopedMoveBindings<'report> {
@@ -909,13 +910,23 @@ pub(crate) fn check_scoped_use_after_move(
         // Only the qualifying items need ownership rows. Preserve their source
         // order and leave the whole-program report and runtime callers alone.
         let mut occurrences = Vec::new();
+        let mut checked_any = false;
         for candidate in candidates {
             let Some(checked) = candidate.check(program, &summaries, &calls) else {
+                // An unproven field return must not hide existing bare-return findings.
+                if candidate.field_return {
+                    continue;
+                }
                 return ScopedUseAfterMove::Unavailable;
             };
+            checked_any = true;
             occurrences.extend(checked.0);
         }
-        ScopedUseAfterMove::Checked(occurrences)
+        if checked_any {
+            ScopedUseAfterMove::Checked(occurrences)
+        } else {
+            ScopedUseAfterMove::Unavailable
+        }
     })
 }
 
@@ -965,18 +976,23 @@ impl<'program> ScopedMove<'program> {
         else {
             return None;
         };
+        let (receiver, field_return) = match &value.canonical.kind {
+            CanonicalExpressionKind::Identifier(_) => (&value.canonical, false),
+            CanonicalExpressionKind::Field { base, .. } => (base.as_ref(), true),
+            _ => return None,
+        };
         let (
             CanonicalExpressionKind::Identifier(_),
             CanonicalExpressionKind::Identifier(consumed_name),
-            CanonicalExpressionKind::Identifier(returned_name),
-        ) = (&callee.kind, &consumed.kind, &value.canonical.kind)
+            CanonicalExpressionKind::Identifier(receiver_name),
+        ) = (&callee.kind, &consumed.kind, &receiver.kind)
         else {
             return None;
         };
         // Filter with the producer's root spelling convention. The resolver
         // join below still has to prove the operand and return bindings.
         let consumed_root = first_resource(consumed_name);
-        let returned_root = first_resource(returned_name);
+        let returned_root = first_resource(receiver_name);
         if (returned_root != consumed_root && returned_root != first_resource(&binder.name))
             || !task.params.iter().any(|param| {
                 is_scoped_move_parameter(param) && first_resource(&param.name) == consumed_root
@@ -994,7 +1010,8 @@ impl<'program> ScopedMove<'program> {
             callee,
             argument,
             consumed,
-            value: &value.canonical,
+            receiver,
+            field_return,
         })
     }
 
@@ -1015,7 +1032,12 @@ impl<'program> ScopedMove<'program> {
             Some((reference, definition))
         };
         let (consumed_reference, consumed) = resolved_definition(self.consumed, "name_ref")?;
-        let (returned_reference, returned) = resolved_definition(self.value, "name_ref")?;
+        let receiver_kind = if self.field_return {
+            "path_root_ref"
+        } else {
+            "name_ref"
+        };
+        let (returned_reference, returned) = resolved_definition(self.receiver, receiver_kind)?;
         let (callee_reference, callee) = resolved_definition(self.callee, "callee_ref")?;
         if consumed_reference.scope_id != consumed.scope_id
             || returned_reference.scope_id != consumed.scope_id
@@ -4646,11 +4668,25 @@ task finish_ticket(consume incoming: Ticket) -> Ticket {
 
     #[test]
     fn scoped_h0801_uses_the_resolved_parameter_and_local_bindings() {
-        for (source, misuse) in [
-            (RENAMED_MOVE.to_string(), true),
+        let field_move = RENAMED_MOVE
+            .replace("serial: Int", "incoming: Int")
+            .replace(
+                "finish_ticket(consume incoming: Ticket) -> Ticket",
+                "finish_ticket(consume incoming: Ticket) -> Int",
+            )
+            .replace("return incoming", "return incoming.incoming");
+        for (source, misuse, field_return) in [
+            (RENAMED_MOVE.to_string(), true, false),
             (
                 RENAMED_MOVE.replace("return incoming", "return replacement"),
                 false,
+                false,
+            ),
+            (field_move.clone(), true, true),
+            (
+                field_move.replace("return incoming.incoming", "return replacement.incoming"),
+                false,
+                true,
             ),
         ] {
             let program = parse_program("renamed.hum", &source);
@@ -4663,6 +4699,7 @@ task finish_ticket(consume incoming: Ticket) -> Ticket {
             .expect("one syntactically qualifying task");
             let summaries = crate::resolve::resolve_callable_summaries(&program);
             let bindings = item.bindings(&summaries).expect("resolved move and return");
+            assert_eq!(item.field_return, field_return);
             assert_eq!(bindings.consumed.definition_kind, "parameter");
             assert_eq!(bindings.consumed.name, "incoming");
             assert_eq!(
@@ -4672,6 +4709,14 @@ task finish_ticket(consume incoming: Ticket) -> Ticket {
                 ),
                 (12, 20)
             );
+            if field_return {
+                let field = super::sole(summaries.definitions.iter().filter(|definition| {
+                    definition.definition_kind == "field" && definition.name == "incoming"
+                }))
+                .expect("same-spelled field");
+                assert_ne!(field.id, bindings.consumed.id);
+                assert_ne!(field.id, bindings.returned.id);
+            }
             if misuse {
                 assert_eq!(bindings.consumed.id, bindings.returned.id);
                 assert_eq!(

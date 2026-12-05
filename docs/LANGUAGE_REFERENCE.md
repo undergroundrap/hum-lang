@@ -899,11 +899,12 @@ or operands.
 
 Plain and JSON `hum check` also report H0801 for a checked use-after-move
 in a single source file when a top-level task binds the result of a direct
-task call that consumes its parameter, then returns that same parameter.
-This check covers the straight-line call and return form. A successful
-`hum check` leaves ownership unestablished for code outside this scope or
-when prerequisite analysis is unavailable. `hum ownership-check` reports
-its analysis status separately.
+task call that consumes its parameter, then returns that same parameter or
+reads one checked direct field of it as the return value. This check covers
+the straight-line call and return form. A successful `hum check` leaves
+ownership unestablished for code outside this scope or when prerequisite
+analysis is unavailable. `hum ownership-check` reports its analysis status
+separately.
 
 See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
