@@ -2,7 +2,7 @@
 
 Date: 2026-12-04
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending a separate go signal.
+Status: ACTIVE — Item A completed in PR #106.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
 Accepted scratch draft SHA-256: 65d683e51db26246c85d4447042e12481813c6ce79c43925948821807257ade7.
@@ -91,7 +91,18 @@ producer occurrence, precedence, and scope before any separate authorization.
 
 ## Current authorization gate
 
-Ocean accepted the pinned unissued draft and authorized preparation of this
-scratch rotation for independent review. Issuance requires separate approval.
-Item A implementation requires a separate go signal after issuance.
+Item A shipped in PR #106.
+Merge commit `b3d0971a222177e17b4961a41966dffa355adad3` matches reviewed tree
+`078a626ad7cb4a37fa88d26b5e5896a365fd13d6`.
+
+PR Full `47456291221/1` passed on Windows and Ubuntu for integration
+`34b5d9515f28ae3204eb81ac2eda7dcb715f9b9e`. Ubuntu's exhaustive canonical-seal
+evidence and `Hum required validation` passed. GitHub Actions App `15368`
+published the required check `145483388308`.
+
+Post-merge CI `47460329128/1` passed Full on the merge commit on Windows
+(job `145484004862`) and Ubuntu (job `145484005276`). Ubuntu's exhaustive
+canonical-seal evidence passed.
+
+Item A is complete. WO35 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
