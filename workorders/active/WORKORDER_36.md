@@ -117,7 +117,7 @@ list keeps its existing entries and order.
 
 ## Exact implementation file allowlist
 
-These eight repository paths define the implementation envelope.
+These nine repository paths define the implementation envelope.
 The implementation starts only after its own approval.
 
 | Path | Authorized change |
@@ -130,6 +130,7 @@ The implementation starts only after its own approval.
 | `docs/DIAGNOSTICS.md` | Add the checked human projection row for H0013. |
 | `tests/cli_decision0030.rs` | Add production CLI acceptance for the pinned fixtures and controls using the existing fixture harness. |
 | `tools/check_all.ps1` | Update the hard-coded compiler-front catalog count from 103 to 104. This allowance covers the count assertion and its failure text. |
+| `tools/test_ci_policy.ps1` | Replace only the `Invoke-HumCompilerFrontChecks` digest in `$CompilerBodies`, from `086c8a1407565627342300f1cab90ce33e660273f8ae1c63758f297c4d9903c7` to `054ce4823b47995185d0e76fec869088c3b1e40cb231e25b164f24e022e25647`, for the approved 103-to-104 catalog count change. |
 
 The pinned accepted policy classifies this implementation inventory as
 Full. Check the scoped parser, CLI, registry, and export tests, and the
