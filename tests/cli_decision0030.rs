@@ -1723,6 +1723,43 @@ fn cli_h0801_reports_scoped_reservation_and_renamed_misuses() {
 }
 
 #[test]
+fn cli_h0801_uses_the_receiver_of_a_checked_direct_field_return() {
+    const FIELD_RETURN: &str = r#"module ledger_field_return
+
+type Reservation {
+  original: Int
+  confirmed: Bool
+}
+
+task confirm(consume reservation: Reservation) -> Reservation {
+  does:
+    set reservation.confirmed = true
+    return reservation
+}
+
+task confirmed_id(consume original: Reservation) -> Int {
+  does:
+    let returned: Reservation = confirm(consume original)
+    return original.original
+}
+"#;
+    let args = "{original:42, confirmed:false}";
+    let misuse = write_cli_fixture("h0801_field_misuse", FIELD_RETURN);
+    assert_h0801_matches_run(&misuse, "confirmed_id", args, "original", 16, 17);
+
+    let corrected = write_cli_fixture(
+        "h0801_field_corrected",
+        &FIELD_RETURN.replace("return original.original", "return returned.original"),
+    );
+    let (plain, _) = assert_check_pair(&corrected, &[], H0907_FULL_STAGES);
+    assert!(plain.is_empty());
+    let run = run_h0801_fixture(&corrected, "confirmed_id", Some(args), false);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
 fn cli_h0801_leaves_unavailable_and_out_of_scope_ownership_on_existing_paths() {
     let blocked = write_cli_fixture(
         "h0801_blocked",
