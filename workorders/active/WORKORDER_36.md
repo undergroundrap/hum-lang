@@ -164,6 +164,45 @@ exactly one H0012, no retained fact for the corrupted target, no
 indexed-assignment diagnostic, and no runner dispatch. Keep this test
 alongside the existing return-seal corruption regression.
 
+## Item A draft publication and Full validation
+
+Local Full is **blocked** on the laptop. The reviewed Item A tree
+`18e6598019b7863530e0d9042cbcfea55c74ee8a` ran
+`cli::public_focused_evidence_resolves_authenticated_pwsh7`, which launches
+system Windows PowerShell 5.1 to run `tools/test_fast_evidence_capture.ps1`.
+The effective `Restricted` policy refused that script with
+`PSSecurityException` (`UnauthorizedAccess`). Full exited 1 without its
+completion footer. The saved `full-native-rerun-receipt.json` records the
+blocked result and has SHA-256
+`c7d5d805e1d5ae501c96ffa9873f6bc4c4e25add270370baa73e7c2fdf38331`.
+
+1. After this amendment lands, verify its landed commit and tree. Replay
+   the independently reviewed nine-file patch on that commit in scratch.
+   Require the same nine paths and a byte-identical base-relative diff with
+   SHA-256 `a781bc562cc83c8fdf54fbdfae5f765382f98f938e2af7c9debff26c3a3d4c31`.
+   Re-pin the base commit, candidate tree, and diff SHA-256 for independent
+   review before publication. Stop on any drift.
+2. With separate owner publication approval, Item A may be pushed and opened
+   as a draft PR before a local Full pass. This is an Item A exception to
+   the local Full requirement in `AGENTS.md` for the documented blocker.
+   All other pre-push checks and Item A acceptance gates still apply.
+   Record local Full as blocked. Keep execution policy and test selection
+   intact.
+3. Before pushing, before marking ready, and again before merging, verify
+   that the newest eligible Main Full is successful on both platforms and
+   fresh under the standing health rule. Before marking ready and again
+   before merging, require passing hosted Full on Windows and Ubuntu and
+   successful `Hum required validation` from GitHub App `15368` through
+   the normal validation workflow. Verify the PR base and head, tested
+   integration SHA and tree, and workflow run and attempt for all results.
+4. From that Windows Full job, retain the passing
+   `cli::public_focused_evidence_resolves_authenticated_pwsh7` result and the
+   `wo25-unit-c-equivalence-powershell` end marker with `outcome=completed`.
+   These identify the Windows PowerShell 5.1 capture in the tested run.
+   Keep the PR draft and stop on drift, a pending or failed gate, or
+   missing or ambiguous evidence. Merge only with separate owner approval
+   through normal branch protection, guarded by the exact reviewed head.
+
 ## Current authorization gate
 
 Ocean approved the H0013 allocation and preparation of this record-only
