@@ -1,7 +1,6 @@
 # Hum Work Order 35 — report H0801 on a checked direct field return
 
 Date: 2026-12-04
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #106.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
