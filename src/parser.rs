@@ -3141,38 +3141,38 @@ impl Parser {
                     authority_context,
                 );
                 authority_events.extend(expression_absent);
-                let seal = build_statement_seal(
+                let statement_seal = build_statement_seal(
                     &statement.canonical_statement_projection,
                     &authority_events,
                     owner,
                     projected_block.as_ref(),
                     authority_block.as_ref(),
                 );
-                validate_statement_seal(&seal)
+                validate_statement_seal(&statement_seal)
                     .expect("parser statement projection must match retained authority");
                 for (ordinal, ((expression, role, intent), assignment)) in roots
                     .into_iter()
                     .zip(&statement.canonical_assignments)
                     .enumerate()
                 {
-                    let mut occurrence =
+                    let mut seal =
                         build_occurrence_seal(expression, owner, role, intent, assignment, ordinal);
                     if ordinal == 1 {
-                        occurrence.indexed_set_target = indexed_set_target_binding(&seal);
+                        seal.indexed_set_target = indexed_set_target_binding(&statement_seal);
                         #[cfg(test)]
-                        if occurrence.indexed_set_target.is_some()
+                        if seal.indexed_set_target.is_some()
                             && let Some(foreign) = self.foreign_indexed_set_target.take()
                         {
                             // Replace only the retained occurrence. The source,
                             // owning statement and occurrence projection stay live.
-                            occurrence.authority = foreign.authority;
-                            occurrence.payload_authority = foreign.payload_authority;
-                            occurrence.malformed_authority = foreign.malformed_authority;
+                            seal.authority = foreign.authority;
+                            seal.payload_authority = foreign.payload_authority;
+                            seal.malformed_authority = foreign.malformed_authority;
                         }
                     }
-                    self.retain_validated_occurrence(occurrence);
+                    self.retain_validated_occurrence(seal);
                 }
-                self.statement_seals.push(seal);
+                self.statement_seals.push(statement_seal);
                 if statement.block_relationship == ParsedBlockRelationship::Opens {
                     projected_blocks.push(projected_open);
                 }
