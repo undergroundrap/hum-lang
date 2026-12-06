@@ -1068,6 +1068,107 @@ struct CanonicalOccurrenceSeal {
     payload_authority: Vec<CanonicalPayloadSealFact>,
     malformed_projection: Vec<CanonicalMalformedSealFact>,
     malformed_authority: Vec<CanonicalMalformedSealFact>,
+    indexed_set_target: Option<ValidatedIndexedSetTarget>,
+}
+
+/// Produced only for the direct target of a validated set statement. It becomes
+/// visible to admission only after the occurrence seal also passes validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedIndexedSetTarget {
+    statement: CanonicalStatementOwner,
+    occurrence: CanonicalOccurrenceIdentity,
+    syntax_node: ParserSyntaxNodeId,
+    range: ParsedSourceRange,
+}
+
+impl ValidatedIndexedSetTarget {
+    pub(crate) fn range(&self) -> &ParsedSourceRange {
+        &self.range
+    }
+
+    pub(crate) fn semantic_origin(&self) -> String {
+        format!(
+            "statement:{:?}/target:{:?}",
+            self.statement.0.traversal, self.occurrence.0.traversal
+        )
+    }
+}
+
+fn indexed_set_target_binding(
+    statement: &CanonicalStatementSeal,
+) -> Option<ValidatedIndexedSetTarget> {
+    use CanonicalStatementEventField as F;
+    use CanonicalStatementSealValue as V;
+    let value = |field| {
+        statement
+            .projection
+            .iter()
+            .find(|fact| fact.field == field)
+            .map(|fact| &fact.value)
+    };
+    let (
+        Some(V::Kind(CanonicalStatementKindEvent::Set)),
+        Some(V::Statement(owner)),
+        Some(V::Root(target, 1, syntax_node)),
+        Some(V::Token(_, keyword, _)),
+        Some(V::Token(_, assignment, _)),
+    ) = (
+        value(F::Kind),
+        value(F::Statement),
+        value(F::TargetRoot),
+        value(F::Keyword),
+        value(F::AssignmentToken),
+    )
+    else {
+        return None;
+    };
+
+    // Independently recover the whole target between the authenticated tokens.
+    // Its location must agree with the expression parser's range.
+    if keyword.start.file != assignment.start.file || keyword.start.line != assignment.start.line {
+        return None;
+    }
+    let start = offset_span(&keyword.start, keyword.byte_len);
+    let between = ParsedSourceRange {
+        byte_len: assignment.start.column.checked_sub(start.column)?,
+        start,
+    };
+    let text = std::str::from_utf8(source_revision_slice(&owner.0.revision, &between)?).ok()?;
+    let target_text = text.trim();
+    let expected_range = ParsedSourceRange {
+        start: offset_span(&between.start, text.len() - text.trim_start().len()),
+        byte_len: target_text.len(),
+    };
+    let open = terminal_element_open(target_text)?;
+    let index = target_text[open + 1..target_text.len() - 1].trim();
+    let digits = index.strip_prefix('-').unwrap_or(index);
+    let numeric = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    if !is_value_identifier(target_text[..open].trim_end())
+        || !(numeric || is_value_identifier(index))
+    {
+        return None;
+    }
+    Some(ValidatedIndexedSetTarget {
+        statement: owner.clone(),
+        occurrence: target.clone(),
+        syntax_node: syntax_node.clone(),
+        range: expected_range,
+    })
+}
+
+fn indexed_set_target_matches(
+    target: &ValidatedIndexedSetTarget,
+    facts: &[CanonicalSealFact],
+) -> bool {
+    facts.iter().any(|fact| {
+        matches!(fact, CanonicalSealFact::Statement(owner) if owner == &target.statement)
+    }) && facts.iter().any(|fact| {
+        matches!(fact, CanonicalSealFact::Occurrence(occurrence) if occurrence == &target.occurrence)
+    }) && facts.iter().any(|fact| {
+        matches!(fact, CanonicalSealFact::AssignmentSyntaxNode(_, node) if node == &target.syntax_node)
+    }) && facts.iter().any(|fact| {
+        matches!(fact, CanonicalSealFact::RootRange(range) if range == &target.range)
+    })
 }
 
 fn canonical_fact_matches(left: &CanonicalSealFact, right: &CanonicalSealFact) -> bool {
@@ -1468,6 +1569,12 @@ fn validate_occurrence_seal_inner(
     ignored_index: Option<usize>,
     ignored_payload_index: Option<usize>,
 ) -> Result<(), &'static str> {
+    if let Some(target) = &seal.indexed_set_target
+        && !(indexed_set_target_matches(target, &seal.projection)
+            && indexed_set_target_matches(target, &seal.authority))
+    {
+        return Err("canonical_indexed_set_target_owner_mismatch_v0");
+    }
     if seal.projection.len() != seal.authority.len() {
         return Err("canonical_occurrence_field_count_corrupt_v0");
     }
@@ -1621,7 +1728,7 @@ fn retained_source_completion(
     let root = seal.projection.iter().any(|fact| {
         matches!(fact, CanonicalSealFact::PreorderOrdinal(candidate, 0) if candidate == node)
     });
-    let completion = root
+    let completion = (root && seal.indexed_set_target.is_none())
         .then(|| retained_predicate_list_completion(source, &range.start))
         .flatten()
         .unwrap_or_else(|| retained_completion_event(kind, source, &range.start));
@@ -2247,6 +2354,8 @@ struct Parser {
     source_owner_seals: Vec<CanonicalSourceOwnerSeal>,
     occurrence_seals: Vec<CanonicalOccurrenceSeal>,
     statement_seals: Vec<CanonicalStatementSeal>,
+    #[cfg(test)]
+    foreign_indexed_set_target: Option<CanonicalOccurrenceSeal>,
 }
 
 #[cfg(test)]
@@ -2259,7 +2368,36 @@ pub(crate) fn parse_source_at_index(
     source: &str,
     semantic_file_index: usize,
 ) -> ParseOutput {
-    let path = path.into();
+    parse_source_impl(
+        path.into(),
+        source,
+        semantic_file_index,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn parse_source_with_foreign_indexed_set_target(
+    path: &str,
+    source: &str,
+    foreign: &ParseOutput,
+) -> ParseOutput {
+    let foreign = foreign
+        .occurrence_seals
+        .iter()
+        .find(|seal| seal.indexed_set_target.is_some())
+        .expect("donor has an indexed set target");
+    validate_occurrence_seal(foreign).expect("donor target must be authentic");
+    parse_source_impl(path.to_owned(), source, 0, Some(foreign.clone()))
+}
+
+fn parse_source_impl(
+    path: String,
+    source: &str,
+    semantic_file_index: usize,
+    #[cfg(test)] foreign_indexed_set_target: Option<CanonicalOccurrenceSeal>,
+) -> ParseOutput {
     let source_revision = CanonicalSourceRevision(source.as_bytes().into());
     let file_traversal = [semantic_file_index];
     let source_blob =
@@ -2290,6 +2428,8 @@ pub(crate) fn parse_source_at_index(
         source_owner_seals: Vec::new(),
         occurrence_seals: Vec::new(),
         statement_seals: Vec::new(),
+        #[cfg(test)]
+        foreign_indexed_set_target,
     };
     let (module, module_occurrences, items) = parser.parse_file_items();
     parser
@@ -2312,7 +2452,27 @@ pub(crate) fn parse_source_at_index(
     );
 
     ParseOutput {
-        file: SourceFile::parser_new(path, module, module_occurrences, items, file_witness),
+        file: SourceFile::parser_new(
+            path,
+            module,
+            module_occurrences,
+            items,
+            file_witness,
+            parser
+                .occurrence_seals
+                .iter()
+                .filter_map(|seal| {
+                    let mut target = seal.indexed_set_target.clone()?;
+                    // The statement independently authenticated the range. The
+                    // retained parsed occurrence supplies the diagnostic span.
+                    target.range = seal.authority.iter().find_map(|fact| match fact {
+                        CanonicalSealFact::RootRange(range) => Some(range.clone()),
+                        _ => None,
+                    })?;
+                    Some(target)
+                })
+                .collect(),
+        ),
         diagnostics: parser.diagnostics,
         diagnostic_occurrences: parser.diagnostic_occurrences,
         source_owner_seals: parser.source_owner_seals,
@@ -2321,6 +2481,9 @@ pub(crate) fn parse_source_at_index(
         canonical_core_parse_context,
     }
 }
+
+#[cfg(test)]
+pub(crate) const INDEXED_SET_SEAL_CONTROL: &str = "task revise(index: UInt) -> List UInt {\n  does:\n    change rows: List UInt = [1]\n    set rows[index] = 2\n    return rows\n}\n";
 
 impl Parser {
     fn retain_validated_occurrence(&mut self, seal: CanonicalOccurrenceSeal) {
@@ -2923,15 +3086,6 @@ impl Parser {
                     statement.canonical_assignments.len(),
                     "parser statement roots and retained assignments must stay aligned"
                 );
-                for (ordinal, ((expression, role, intent), assignment)) in roots
-                    .into_iter()
-                    .zip(&statement.canonical_assignments)
-                    .enumerate()
-                {
-                    let seal =
-                        build_occurrence_seal(expression, owner, role, intent, assignment, ordinal);
-                    self.retain_validated_occurrence(seal);
-                }
                 let projected_statement = match owner.projection.get(5) {
                     Some(CanonicalSourceOwnerFact::Statement(statement)) => statement,
                     _ => panic!("statement projection requires statement owner"),
@@ -2987,16 +3141,38 @@ impl Parser {
                     authority_context,
                 );
                 authority_events.extend(expression_absent);
-                let seal = build_statement_seal(
+                let statement_seal = build_statement_seal(
                     &statement.canonical_statement_projection,
                     &authority_events,
                     owner,
                     projected_block.as_ref(),
                     authority_block.as_ref(),
                 );
-                validate_statement_seal(&seal)
+                validate_statement_seal(&statement_seal)
                     .expect("parser statement projection must match retained authority");
-                self.statement_seals.push(seal);
+                for (ordinal, ((expression, role, intent), assignment)) in roots
+                    .into_iter()
+                    .zip(&statement.canonical_assignments)
+                    .enumerate()
+                {
+                    let mut seal =
+                        build_occurrence_seal(expression, owner, role, intent, assignment, ordinal);
+                    if ordinal == 1 {
+                        seal.indexed_set_target = indexed_set_target_binding(&statement_seal);
+                        #[cfg(test)]
+                        if seal.indexed_set_target.is_some()
+                            && let Some(foreign) = self.foreign_indexed_set_target.take()
+                        {
+                            // Replace only the retained occurrence. The source,
+                            // owning statement and occurrence projection stay live.
+                            seal.authority = foreign.authority;
+                            seal.payload_authority = foreign.payload_authority;
+                            seal.malformed_authority = foreign.malformed_authority;
+                        }
+                    }
+                    self.retain_validated_occurrence(seal);
+                }
+                self.statement_seals.push(statement_seal);
                 if statement.block_relationship == ParsedBlockRelationship::Opens {
                     projected_blocks.push(projected_open);
                 }
@@ -5572,6 +5748,7 @@ fn build_occurrence_seal(
         payload_authority,
         malformed_projection,
         malformed_authority,
+        indexed_set_target: None,
     }
 }
 
@@ -15240,6 +15417,7 @@ task after() -> UInt {
             source_owner_seals: Vec::new(),
             occurrence_seals: Vec::new(),
             statement_seals: Vec::new(),
+            foreign_indexed_set_target: None,
         }
     }
 
@@ -15272,6 +15450,43 @@ task after() -> UInt {
         assert_eq!(diagnostic.severity, Severity::Error);
         // The corrupt statement is not retained into Core.
         assert!(parser.occurrence_seals.is_empty());
+    }
+
+    #[test]
+    fn foreign_indexed_set_occurrence_fails_closed_without_retaining_target() {
+        let path = "indexed-set-seal.hum";
+        let source = super::INDEXED_SET_SEAL_CONTROL;
+        let honest = parse_source(path, source);
+        let foreign = parse_source(
+            path,
+            &source.replace("    set rows", "    set rows = [1]\n    set rows"),
+        );
+        assert!(honest.diagnostics.is_empty());
+        assert!(foreign.diagnostics.is_empty());
+        let [target] = honest.file.indexed_set_targets() else {
+            panic!("expected exactly one authenticated indexed target");
+        };
+        let [donor] = foreign.file.indexed_set_targets() else {
+            panic!("expected exactly one authenticated donor target");
+        };
+        assert_ne!(target.statement, donor.statement);
+        assert_ne!(target.occurrence, donor.occurrence);
+        assert_eq!(target.range.byte_len, donor.range.byte_len);
+        assert_eq!(target.range.start, super::Span::new(path, 4, 9));
+        let corrupted = super::parse_source_with_foreign_indexed_set_target(path, source, &foreign);
+        assert_eq!(corrupted.diagnostics.len(), 1);
+        assert_eq!(
+            corrupted.diagnostics[0].code,
+            DiagnosticCode::INTERNAL_SOURCE_OCCURRENCE_INVARIANT_VIOLATED
+        );
+        assert_eq!(
+            corrupted.occurrence_seals.len() + 1,
+            honest.occurrence_seals.len()
+        );
+        assert!(corrupted.occurrence_seals.iter().all(|seal| {
+            validate_occurrence_seal(seal).is_ok() && seal.indexed_set_target.is_none()
+        }));
+        assert!(corrupted.file.indexed_set_targets().is_empty());
     }
 
     fn collect_f4_expression_inventory(

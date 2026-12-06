@@ -504,14 +504,13 @@ fn cli_h0642_set_negative_literal_via_production_binary() {
     );
 }
 
+const H0642_SET_PLACES: &str = "type Counter {\n  count: UInt\n}\n\ntask t() -> UInt {\n  does:\n    change xs: List UInt = [1, 2]\n    change counter: Counter = {count: 1}\n    set xs[0] = -5\n    set counter.count = (-5)\n    return xs[0]\n}\n";
+
 #[test]
 fn cli_h0642_set_indexed_and_field_places_via_production_binary() {
     // Indexed (`List UInt` element) and field (record `UInt` field) places
     // are H0642 through the production binary.
-    let path = write_cli_fixture(
-        "h0642_set_places",
-        "type Counter {\n  count: UInt\n}\n\ntask t() -> UInt {\n  does:\n    change xs: List UInt = [1, 2]\n    change counter: Counter = {count: 1}\n    set xs[0] = -5\n    set counter.count = (-5)\n    return xs[0]\n}\n",
-    );
+    let path = write_cli_fixture("h0642_set_places", H0642_SET_PLACES);
     let out = run_hum(&["check"], &path);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -532,6 +531,7 @@ fn cli_h0642_set_indexed_and_field_places_via_production_binary() {
         !stderr.contains("H0643"),
         "no H0643 duplicating the H0642: {stderr}"
     );
+    assert_wo36_check_sites(&path, &[("H0642", 9, 5), ("H0642", 10, 5)]);
 }
 
 #[test]
@@ -856,6 +856,136 @@ fn assert_check_pair(path: &Path, codes: &[&str], stages: &str) -> (String, Stri
         );
     }
     (stderr, report)
+}
+
+const WO36_LEDGER: &str = "task revise(index: UInt) -> List UInt {\n  does:\n    change rows: List UInt = [1]\n    set rows[index] = 2\n    return rows\n}\n";
+const WO36_APP: &str = r#"module probe
+
+app probe {
+  uses:
+    stdout.write
+
+  starts with:
+    run_tool
+
+  task run_tool -> Result Unit, OutputError {
+    uses:
+      stdout.write
+
+    fails when:
+      output is denied
+
+    allocates:
+      one bounded text buffer
+
+    does:
+      let written = try stdout_write("INDEXED_SET_SENTINEL")
+      let index: UInt = 0
+      change rows: List UInt = [1]
+      set rows[index] = 2
+      return written
+  }
+}
+"#;
+
+fn assert_wo36_check_sites(path: &Path, sites: &[(&str, usize, usize)]) {
+    let codes = sites.iter().map(|(code, _, _)| *code).collect::<Vec<_>>();
+    let (plain, json) = assert_check_pair(path, &codes, H0907_FULL_STAGES);
+    assert!(!plain.contains("H0012"), "{plain}");
+    assert!(!json.contains("H0012"), "{json}");
+    for ((code, line, column), row) in sites.iter().zip(check_json_error_rows(&json)) {
+        assert!(
+            plain.contains(&format!(":{line}:{column}: error[{code}]")),
+            "{plain}"
+        );
+        assert!(
+            row.contains(&format!(r#""line": {line}, "column": {column}}}"#)),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn cli_h0013_indexed_assignment_and_h0642_precedence() {
+    let minimal =
+        "task revise(change rows: List UInt, index: UInt) {\n  does:\n    set rows[index] = 2\n}\n";
+    let path = write_cli_fixture("wo36_minimal", minimal);
+    assert_wo36_check_sites(&path, &[("H0013", 3, 9)]);
+
+    for (name, index, rhs, code, column) in [
+        ("dynamic", "index", "2", "H0013", 9),
+        ("literal", "0", "2", "H0013", 9),
+        ("out_of_bounds", "1", "2", "H0013", 9),
+        ("dynamic_negative", "index", "-5", "H0013", 9),
+        ("literal_negative", "0", "-5", "H0642", 5),
+    ] {
+        let source = WO36_LEDGER.replace("rows[index] = 2", &format!("rows[{index}] = {rhs}"));
+        let path = write_cli_fixture(&format!("wo36_ledger_{name}"), &source);
+        assert_wo36_check_sites(&path, &[(code, 4, column)]);
+        let out = Command::new(hum_binary())
+            .arg("run")
+            .arg(&path)
+            .args(["--entry", "revise", "--args", "0"])
+            .output()
+            .expect("real explicit-entry run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+        assert_eq!(stderr.matches("error[H0013]").count(), 1, "{stderr}");
+        assert!(stderr.contains(":4:9: error[H0013]"), "{stderr}");
+        assert!(
+            !stderr.contains("H0012") && !stderr.contains("H0642"),
+            "{stderr}"
+        );
+    }
+
+    let dynamic_with_field_error = H0642_SET_PLACES
+        .replace("task t()", "task t(index: UInt)")
+        .replace("set xs[0]", "set xs[index]");
+    let path = write_cli_fixture("wo36_h0642_dynamic", &dynamic_with_field_error);
+    assert_wo36_check_sites(&path, &[("H0642", 10, 5)]);
+}
+
+#[test]
+fn cli_h0013_default_app_refuses_before_stdout_effect() {
+    for (name, target, rhs, code, column) in [
+        ("literal", "rows[0]", "2", "H0013", 11),
+        ("dynamic", "rows[index]", "2", "H0013", 11),
+        ("literal_negative", "rows[0]", "-5", "H0642", 7),
+        ("dynamic_negative", "rows[index]", "-5", "H0013", 11),
+        ("whole_list", "rows", "[2]", "", 0),
+    ] {
+        let src = WO36_APP.replace("set rows[index] = 2", &format!("set {target} = {rhs}"));
+        let path = write_cli_fixture(&format!("wo36_app_{name}"), &src);
+        let out = run_hum(&["run", "--allow", "stdout.write"], &path);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if code.is_empty() {
+            assert_eq!(out.status.code(), Some(0), "{stderr}");
+            assert_eq!(out.stdout, b"INDEXED_SET_SENTINEL");
+            continue;
+        }
+        assert_wo36_check_sites(&path, &[(code, 24, column)]);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+        assert!(!stderr.contains("H0012"), "{stderr}");
+        if code == "H0642" {
+            assert!(
+                stderr.contains(":24:7 [rejected_negative_integer_literal_in_uint_position_v0]"),
+                "{stderr}"
+            );
+            assert_eq!(stderr.matches("diagnostic=H0642").count(), 1, "{stderr}");
+            assert!(!stderr.contains("H0013"), "{stderr}");
+        } else {
+            assert_eq!(stderr.matches("error[H0013]").count(), 1, "{stderr}");
+            assert!(stderr.contains(":24:11: error[H0013]"), "{stderr}");
+            if target == "rows[index]" {
+                assert!(
+                    stderr.contains(":24:7 [unchecked_statement_type_v0]"),
+                    "{stderr}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

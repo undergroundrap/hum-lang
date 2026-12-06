@@ -111,8 +111,8 @@ use std::time::{Duration, Instant};
 
 use ast::Program;
 use diagnostic::{
-    Diagnostic, DiagnosticOccurrence, DiagnosticOccurrenceCollector, DiagnosticOccurrenceId,
-    DiagnosticOccurrenceSet, PriorBlockerRef, Severity,
+    Diagnostic, DiagnosticCode, DiagnosticOccurrence, DiagnosticOccurrenceCollector,
+    DiagnosticOccurrenceId, DiagnosticOccurrenceSet, PriorBlockerRef, Severity,
 };
 
 fn main() -> ExitCode {
@@ -572,6 +572,16 @@ fn run() -> Result<ExitCode, String> {
     {
         diagnostics.extend(project_owned_occurrences(
             occurrences,
+            &mut diagnostic_occurrences,
+        )?);
+    }
+    if options.command == "check"
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        diagnostics.extend(project_indexed_set_refusals(
+            &program,
             &mut diagnostic_occurrences,
         )?);
     }
@@ -1210,6 +1220,7 @@ fn validate_aq_diagnostic_occurrences(
 enum RunCommandDisposition {
     ComposedDiagnostics {
         exit_code: u8,
+        preflight_report: Option<String>,
     },
     SelectedDiagnostics {
         diagnostics: Vec<Diagnostic>,
@@ -1325,7 +1336,10 @@ where
         .any(|diagnostic| diagnostic.severity == Severity::Error);
     if has_errors {
         return Ok(RunCommandExecution {
-            disposition: RunCommandDisposition::ComposedDiagnostics { exit_code: 1 },
+            disposition: RunCommandDisposition::ComposedDiagnostics {
+                exit_code: 1,
+                preflight_report: None,
+            },
             diagnostics,
             diagnostic_occurrences,
             reanalyzable_projections,
@@ -1335,6 +1349,7 @@ where
         });
     }
 
+    let mut unchecked_preflight_report = None;
     if entry.is_none() && app_analysis.entry.is_some() {
         if resolve::resolve_has_errors(&program, &diagnostics) {
             return Ok(RunCommandExecution {
@@ -1364,7 +1379,18 @@ where
                 total,
             });
         }
-        if full_type_check::full_type_check_has_errors(&program, &diagnostics) {
+        let preflight = full_type_check::full_type_check_summary(&program, &diagnostics);
+        if preflight.blocking_issues > 0
+            && preflight.blocking_issues == preflight.unchecked_statements
+        {
+            // An unchecked row blocks execution but carries no error diagnostic.
+            // Keep the entire report, including any unrelated unchecked rows.
+            // The authenticated indexed target can add a source-located refusal.
+            unchecked_preflight_report = Some(full_type_check::full_type_check_text(
+                &program,
+                &diagnostics,
+            ));
+        } else if preflight.blocking_issues > 0 {
             if full_type_check::full_type_check_has_only_predicate_errors(&program, &diagnostics)
                 && let Some(app_entry) = app_analysis.entry.as_ref()
             {
@@ -1398,6 +1424,30 @@ where
                 total,
             });
         }
+    }
+
+    let indexed_set_refusals = project_indexed_set_refusals(&program, &mut diagnostic_occurrences)?;
+    let refusal = match (indexed_set_refusals.is_empty(), unchecked_preflight_report) {
+        (true, None) => None,
+        (true, Some(text)) => Some(RunCommandDisposition::Text { text, exit_code: 1 }),
+        (false, preflight_report) => {
+            diagnostics.extend(indexed_set_refusals);
+            Some(RunCommandDisposition::ComposedDiagnostics {
+                exit_code: 1,
+                preflight_report,
+            })
+        }
+    };
+    if let Some(disposition) = refusal {
+        return Ok(RunCommandExecution {
+            disposition,
+            diagnostics,
+            diagnostic_occurrences,
+            reanalyzable_projections,
+            runtime_diagnostic_occurrences: None,
+            timings,
+            total,
+        });
     }
 
     let (native_layout_analysis, native_feature) = if native_admission_requested(native) {
@@ -1518,6 +1568,30 @@ where
     })
 }
 
+fn project_indexed_set_refusals(
+    program: &Program,
+    authority: &mut DiagnosticOccurrenceSet,
+) -> Result<Vec<Diagnostic>, String> {
+    let code = DiagnosticCode::INDEXED_ASSIGNMENT_NOT_SUPPORTED;
+    let occurrences = program
+        .files
+        .iter()
+        .flat_map(|file| file.indexed_set_targets())
+        .map(|target| {
+            let origin = target.semantic_origin();
+            DiagnosticOccurrence::registered_cause(
+                diagnostic_catalog::DiagnosticCauseKey::producer_owned(195),
+                Diagnostic::error(code, code.title(), Some(target.range().start.clone()))
+                    .with_help("Assign a replacement list to the whole binding."),
+                origin.clone(),
+                vec![origin],
+            )
+            .map_err(|error| format!("diagnostic invariant failure: {error:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    project_owned_occurrences(occurrences, authority)
+}
+
 fn project_owned_occurrences(
     occurrences: Vec<DiagnosticOccurrence>,
     authority: &mut DiagnosticOccurrenceSet,
@@ -1554,8 +1628,14 @@ fn render_run_command_execution(execution: RunCommandExecution, show_timings: bo
         runtime_diagnostic_occurrences,
     ));
     let code = match disposition {
-        RunCommandDisposition::ComposedDiagnostics { exit_code } => {
+        RunCommandDisposition::ComposedDiagnostics {
+            exit_code,
+            preflight_report,
+        } => {
             print_diagnostics(&diagnostics);
+            if let Some(text) = preflight_report {
+                eprint!("{text}");
+            }
             ExitCode::from(exit_code)
         }
         RunCommandDisposition::SelectedDiagnostics {
@@ -1669,8 +1749,14 @@ fn execute_run_command_json(
         print_timings(&timings, total);
     }
     match disposition {
-        RunCommandDisposition::ComposedDiagnostics { exit_code } => {
+        RunCommandDisposition::ComposedDiagnostics {
+            exit_code,
+            preflight_report,
+        } => {
             print_diagnostics(&diagnostics);
+            if let Some(text) = preflight_report {
+                eprint!("{text}");
+            }
             emit_run_json_envelope("not_executed", exit_code, &[], &[], None)
         }
         RunCommandDisposition::SelectedDiagnostics {
@@ -4857,6 +4943,74 @@ mod tests {
     }
 
     #[test]
+    fn run_refuses_authentic_or_swapped_indexed_set_before_dispatch() {
+        use super::LoadedProgram;
+        use crate::{ast::Program, diagnostic::DiagnosticCode, parser};
+        use std::{collections::BTreeMap, time::Duration};
+
+        let path = "indexed-set-admission.hum";
+        let source = parser::INDEXED_SET_SEAL_CONTROL;
+        let donor = parser::parse_source(
+            path,
+            &source.replace("    set rows", "    set rows = [1]\n    set rows"),
+        );
+        for (parsed, expected) in [
+            (
+                parser::parse_source(path, source),
+                DiagnosticCode::INDEXED_ASSIGNMENT_NOT_SUPPORTED,
+            ),
+            (
+                parser::parse_source_with_foreign_indexed_set_target(path, source, &donor),
+                DiagnosticCode::INTERNAL_SOURCE_OCCURRENCE_INVARIANT_VIOLATED,
+            ),
+        ] {
+            let loaded = LoadedProgram {
+                program: Program {
+                    files: vec![parsed.file],
+                },
+                diagnostics: parsed.diagnostics,
+                diagnostic_occurrences: parsed.diagnostic_occurrences,
+                reanalyzable_projections: BTreeMap::new(),
+                timings: Vec::new(),
+                total: Duration::ZERO,
+                app_entry_ran_for_all_files: false,
+                has_single_resolved_app_entry: false,
+            };
+            let execution = execute_run_command(
+                loaded,
+                false,
+                Some("revise"),
+                &[OsString::from("0")],
+                &crate::operator_grant::OperatorGrantPolicy::default(),
+                |_, _, _, _, _, _, _, _| panic!("indexed target refusal must precede dispatch"),
+            )
+            .expect("admission composes the sealed diagnostic");
+            assert!(matches!(
+                execution.disposition,
+                RunCommandDisposition::ComposedDiagnostics {
+                    exit_code: 1,
+                    preflight_report: None
+                }
+            ));
+            let [diagnostic] = execution.diagnostics.as_slice() else {
+                panic!(
+                    "expected one admission diagnostic: {:?}",
+                    execution.diagnostics
+                );
+            };
+            assert_eq!(diagnostic.code, expected);
+            if expected == DiagnosticCode::INDEXED_ASSIGNMENT_NOT_SUPPORTED {
+                assert_eq!(
+                    diagnostic.span,
+                    Some(crate::diagnostic::Span::new(path, 4, 9))
+                );
+            }
+            assert!(execution.runtime_diagnostic_occurrences.is_none());
+            assert_eq!(execution.diagnostic_occurrences.occurrences().count(), 1);
+        }
+    }
+
+    #[test]
     fn post_aq_real_command_app_reanalysis_composes_exactly() {
         let invalid_path = PathBuf::from("fixtures/app_entry/session_x_missing_start_fail.hum");
         let loaded = load_program(std::slice::from_ref(&invalid_path))
@@ -4888,7 +5042,10 @@ mod tests {
         assert_eq!(runner_calls, 0);
         assert!(matches!(
             &execution.disposition,
-            RunCommandDisposition::ComposedDiagnostics { exit_code: 1 }
+            RunCommandDisposition::ComposedDiagnostics {
+                exit_code: 1,
+                preflight_report: None
+            }
         ));
         assert_eq!(execution.diagnostics, vec![old.diagnostic().clone()]);
         assert!(execution.reanalyzable_projections.is_empty());
@@ -4936,7 +5093,10 @@ mod tests {
         assert_eq!(runner_calls, 0);
         assert!(matches!(
             &execution.disposition,
-            RunCommandDisposition::ComposedDiagnostics { exit_code: 1 }
+            RunCommandDisposition::ComposedDiagnostics {
+                exit_code: 1,
+                preflight_report: None
+            }
         ));
         assert_eq!(
             execution.diagnostics,

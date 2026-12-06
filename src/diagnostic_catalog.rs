@@ -1860,6 +1860,15 @@ diagnostic_causes!(
         "type_check",
         "type_relationship",
         "type_diagnostic_route"
+    ),
+    (
+        195,
+        "indexed_assignment_not_supported_v0",
+        INDEXED_ASSIGNMENT_NOT_SUPPORTED,
+        "source_shape",
+        "shared_preflight",
+        "indexed_set_target",
+        "indexed_set_target_route"
     )
 );
 
@@ -2201,6 +2210,7 @@ const fn historical_public_ordinal(key: DiagnosticCodeKey) -> u16 {
         100 => 100,
         101 => 101,
         102 => 102,
+        103 => 103,
         _ => u16::MAX,
     }
 }
@@ -2472,6 +2482,15 @@ diagnostic_code_allocations!(
         SOURCE_SHAPE,
         "source_shape",
         "parser"
+    ),
+    (
+        103,
+        INDEXED_ASSIGNMENT_NOT_SUPPORTED,
+        "H0013",
+        "indexed assignment is not supported",
+        SOURCE_SHAPE,
+        "source_shape",
+        "shared_preflight"
     ),
     (
         9,
@@ -3931,6 +3950,12 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         explanation: "A statically known `Text` operand reaches integer `+` in a task body.",
         repair: "Supply integer operands to `+`.",
     },
+    DiagnosticInfo {
+        code: DiagnosticCode::INDEXED_ASSIGNMENT_NOT_SUPPORTED,
+        default_severity: Severity::Error,
+        explanation: "A `set` statement targets a direct indexed element of a binding. Hum refuses the assignment before execution.",
+        repair: "Assign a replacement list to the whole binding.",
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4952,12 +4977,12 @@ mod tests {
     #[test]
     fn canonical_registry_and_checked_projections_are_valid() {
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 100);
+        assert_eq!(summary.active_codes, 101);
         assert_eq!(summary.retired_codes, 3);
         assert_eq!(summary.reserved_families, 3);
         assert_eq!(validate_static_registry(), Ok(summary));
         validate_checked_documents(&checked_documents()).expect("checked documents");
-        assert_eq!(DIAGNOSTIC_CAUSES.len(), 194);
+        assert_eq!(DIAGNOSTIC_CAUSES.len(), 195);
         assert_eq!(DIAGNOSTIC_PRECEDENCE.len(), 9);
         for dominant in super::H090_CAUSES {
             for suppressed in super::H1401_CAUSES.iter().chain(super::H1402_CAUSES.iter()) {
@@ -5031,7 +5056,30 @@ mod tests {
         assert!(causes.iter().all(|cause| {
             cause.semantic_owner == "native_program" && cause.owning_stage == "native_admission"
         }));
-        assert_eq!(all().len(), 103);
+        assert_eq!(all().len(), 104);
+    }
+
+    #[test]
+    fn indexed_assignment_refusal_uses_the_approved_allocation() {
+        let info = find("H0013").expect("indexed target diagnostic");
+        let code = DiagnosticCode::INDEXED_ASSIGNMENT_NOT_SUPPORTED;
+        assert_eq!(info.code, code);
+        assert_eq!(info.default_severity, crate::diagnostic::Severity::Error);
+        assert_eq!(code.title(), "indexed assignment is not supported");
+        let allocation = super::allocation(code.key());
+        assert_eq!(allocation.key, super::DiagnosticCodeKey(103));
+        assert_eq!(allocation.public_ordinal, 103);
+        assert_eq!(allocation.family, super::DiagnosticFamilyKey::SOURCE_SHAPE);
+        assert_eq!(allocation.status, AllocationStatus::Active);
+        assert_eq!(allocation.semantic_owner, "source_shape");
+        assert_eq!(allocation.owning_stage, "shared_preflight");
+        let cause = super::diagnostic_cause(code, "indexed_assignment_not_supported_v0")
+            .expect("indexed target cause");
+        assert_eq!(cause.key, super::DiagnosticCauseKey::producer_owned(195));
+        assert_eq!(cause.semantic_owner, allocation.semantic_owner);
+        assert_eq!(cause.owning_stage, allocation.owning_stage);
+        assert_eq!(cause.origin_kind, "indexed_set_target");
+        assert_eq!(cause.route_kind, "indexed_set_target_route");
     }
 
     #[test]
@@ -5539,7 +5587,7 @@ mod tests {
         assert_eq!(cause.key.ordinal(), 192);
 
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 100);
+        assert_eq!(summary.active_codes, 101);
         assert_eq!(summary.retired_codes, 3);
     }
 

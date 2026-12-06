@@ -221,6 +221,7 @@ unallocated rather than implicitly free.
 | `H0010` | error | comparison chaining is not supported | One comparison uses another comparison as an operand; write and join independent comparisons instead. |
 | `H0011` | error | integer literal out of range | An integer literal does not fit in the 64-bit signed range; `-9223372036854775808` is `i64::MIN` and is in range. |
 | `H0012` | error | internal source-occurrence invariant violated | The compiler's sealed source occurrence failed validation — a compiler bug; the statement is not retained. Report with the triggering source. |
+| `H0013` | error | indexed assignment is not supported | A `set` statement targets a direct indexed element of a binding. Hum refuses the assignment before execution. |
 
 ### Intent Block Discipline
 
