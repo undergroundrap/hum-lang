@@ -497,6 +497,7 @@ pub struct SourceFile {
     pub(crate) module_occurrences: Vec<ModuleOccurrence>,
     pub items: Vec<Item>,
     canonical_core_file_witness: Option<CanonicalCoreFileWitness>,
+    indexed_set_targets: Vec<crate::parser::ValidatedIndexedSetTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1797,6 +1798,7 @@ impl SourceFile {
         module_occurrences: Vec<ModuleOccurrence>,
         items: Vec<Item>,
         witness: CanonicalCoreFileWitness,
+        indexed_set_targets: Vec<crate::parser::ValidatedIndexedSetTarget>,
     ) -> Self {
         Self {
             path,
@@ -1804,6 +1806,7 @@ impl SourceFile {
             module_occurrences,
             items,
             canonical_core_file_witness: Some(witness),
+            indexed_set_targets,
         }
     }
 
@@ -1819,7 +1822,12 @@ impl SourceFile {
             module_occurrences: Vec::new(),
             items,
             canonical_core_file_witness: None,
+            indexed_set_targets: Vec::new(),
         }
+    }
+
+    pub(crate) fn indexed_set_targets(&self) -> &[crate::parser::ValidatedIndexedSetTarget] {
+        &self.indexed_set_targets
     }
 
     fn canonical_core_file_witness(&self) -> Result<&CanonicalCoreFileWitness, &'static str> {
