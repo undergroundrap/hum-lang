@@ -174,7 +174,7 @@ The effective `Restricted` policy refused that script with
 `PSSecurityException` (`UnauthorizedAccess`). Full exited 1 without its
 completion footer. The saved `full-native-rerun-receipt.json` records the
 blocked result and has SHA-256
-`c7d5d805e1d5ae501c96ffa9873f6bc4c4e25add270370baa73e7c2fdf38331`.
+`c7d5d805e1d5ae501c96ffa9873f6bc4bc4e25add270370baa73e7c2fdf38331`.
 
 1. After this amendment lands, verify its landed commit and tree. Replay
    the independently reviewed nine-file patch on that commit in scratch.
