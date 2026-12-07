@@ -131,6 +131,86 @@ struct TypedStatement {
     help: Option<String>,
     prior_blocker: Option<crate::diagnostic::PriorBlockerRef>,
     diagnostic_occurrence: Option<DiagnosticOccurrence>,
+    list_replacements: Vec<ListReplaceType>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ListReplaceType {
+    pub(crate) span: Span,
+    pub(crate) rows: String,
+    pub(crate) incoming: String,
+    pub(crate) index: ListReplaceIndex,
+    pub(crate) element: ListReplaceElement,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ListReplaceIndex {
+    Literal(i64),
+    Binding(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ListReplaceElement {
+    Int,
+    UInt,
+    Bool,
+    Text,
+    Unit,
+    Path,
+    List(Box<ListReplaceElement>),
+    Record(Vec<(String, ListReplaceElement)>),
+}
+
+impl ListReplaceElement {
+    pub(crate) fn invalid_literal<'a>(
+        &self,
+        expression: &'a crate::ast::CanonicalExpression,
+    ) -> Option<&'a Span> {
+        use crate::ast::CanonicalExpressionKind as Expr;
+        use ListReplaceElement as Element;
+        let compatible = match (&expression.kind, self) {
+            (Expr::Group(inner), _) => return self.invalid_literal(inner),
+            (Expr::IntLiteral(value), Element::UInt) => *value >= 0,
+            (Expr::UIntLiteral(value), Element::Int | Element::UInt) => {
+                i64::try_from(*value).is_ok()
+            }
+            (Expr::IntLiteral(_), Element::Int)
+            | (Expr::BoolLiteral(_), Element::Bool)
+            | (Expr::TextLiteral(_), Element::Text)
+            | (Expr::Unit, Element::Unit) => true,
+            (Expr::ListLiteral(values), Element::List(element)) => {
+                return values
+                    .iter()
+                    .find_map(|value| element.invalid_literal(value));
+            }
+            (Expr::RecordLiteral { fields, .. }, Element::Record(expected))
+                if fields.len() == expected.len() =>
+            {
+                for (name, element) in expected {
+                    let Some((_, value)) = fields.iter().find(|(field, _)| field == name) else {
+                        return Some(&expression.range.start);
+                    };
+                    if let Some(span) = element.invalid_literal(value) {
+                        return Some(span);
+                    }
+                }
+                true
+            }
+            (
+                Expr::IntLiteral(_)
+                | Expr::UIntLiteral(_)
+                | Expr::BoolLiteral(_)
+                | Expr::TextLiteral(_)
+                | Expr::ListLiteral(_)
+                | Expr::RecordLiteral { .. }
+                | Expr::Unit,
+                _,
+            ) => false,
+            // The runtime certifies computed values at the binding boundary.
+            _ => true,
+        };
+        (!compatible).then_some(&expression.range.start)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +331,7 @@ pub fn full_type_check_has_errors(program: &Program, diagnostics: &[Diagnostic])
 #[derive(Debug)]
 pub(crate) struct CheckStageOutcome {
     pub diagnostics: Vec<Diagnostic>,
+    pub(crate) list_replace_types: Vec<ListReplaceType>,
 }
 
 pub(crate) fn check_stage_outcome(
@@ -259,7 +340,14 @@ pub(crate) fn check_stage_outcome(
     has_default_app_entry: bool,
 ) -> Result<CheckStageOutcome, String> {
     let report = build_report(program, diagnostics);
-    check_stage_outcome_from_report(&report, has_default_app_entry)
+    let mut outcome = check_stage_outcome_from_report(&report, has_default_app_entry)?;
+    outcome.list_replace_types = report
+        .items
+        .into_iter()
+        .flat_map(|item| item.statements)
+        .flat_map(|statement| statement.list_replacements)
+        .collect();
+    Ok(outcome)
 }
 
 fn check_stage_outcome_from_report(
@@ -268,6 +356,7 @@ fn check_stage_outcome_from_report(
 ) -> Result<CheckStageOutcome, String> {
     let mut out = CheckStageOutcome {
         diagnostics: Vec::new(),
+        list_replace_types: Vec::new(),
     };
     for item in &report.items {
         for statement in &item.statements {
@@ -984,7 +1073,12 @@ fn type_item(
         // block openers before typing the statement, so the for-each binder
         // and block-local lets land in the pushed scope; pop on block_close.
         scopes.handle_block_boundary(statement.kind);
-        let typed = type_statement(
+        let list_replacements = if !blocked && statement.text.contains("list_replace") {
+            list_replace_types(parsed, &scopes, field_types)
+        } else {
+            Vec::new()
+        };
+        let mut typed = type_statement(
             &item_identity,
             item,
             index,
@@ -1002,6 +1096,9 @@ fn type_item(
             core_verify_access,
             parsed,
         );
+        if typed.status.starts_with("accepted_") {
+            typed.list_replacements = list_replacements;
+        }
         statements.push(typed);
     }
     let status = item_status(&statements, blocked);
@@ -1734,6 +1831,7 @@ fn typed_statement(
         help: None,
         prior_blocker: None,
         diagnostic_occurrence: None,
+        list_replacements: Vec::new(),
     };
     // BDFL-authorized (Decision 0030 correction): the full-type statement
     // mismatch is a demonstrated rejection that now carries registered
@@ -1978,6 +2076,17 @@ fn builtin_task_signatures() -> BTreeMap<String, TaskSignature> {
             },
         ),
         (
+            name_key("list_replace"),
+            TaskSignature {
+                params: vec![
+                    signature_param("List T", true),
+                    signature_param("UInt", true),
+                    signature_param("T", true),
+                ],
+                return_type: Some("Bool".to_string()),
+            },
+        ),
+        (
             name_key("stdout_write"),
             TaskSignature {
                 params: vec![signature_param("Text", true)],
@@ -2058,17 +2167,19 @@ fn call_shape_issue(
 ) -> Option<CallShapeIssue> {
     let builtins = builtin_task_signatures();
     // The canonical call tree keeps the nonempty argument expressions. Recover
-    // empty slots for this builtin from the original call at the exact span.
-    let empty_bounded_calls = expression_text_for_statement(statement)
-        .filter(|text| text.contains("files_read_text_bounded"))
+    // empty slots for these builtins from the original call at the exact span.
+    let empty_builtin_calls = expression_text_for_statement(statement)
+        .filter(|text| text.contains("files_read_text_bounded") || text.contains("list_replace"))
         .map(|text| {
             typed_failure::calls_in_expression(text)
                 .iter()
                 .filter(|call| {
-                    call.callee == "files_read_text_bounded"
-                        && call
-                            .argument_text()
-                            .is_some_and(typed_failure::has_stray_empty_argument)
+                    matches!(
+                        call.callee.as_str(),
+                        "files_read_text_bounded" | "list_replace"
+                    ) && call
+                        .argument_text()
+                        .is_some_and(typed_failure::has_stray_empty_argument)
                 })
                 .filter_map(|call| typed_failure::call_span_in_statement(statement, call))
                 .collect::<Vec<_>>()
@@ -2078,7 +2189,7 @@ fn call_shape_issue(
         expression: &crate::ast::CanonicalExpression,
         builtins: &BTreeMap<String, TaskSignature>,
         task_signatures: &BTreeMap<String, TaskSignature>,
-        empty_bounded_calls: &[Span],
+        empty_builtin_calls: &[Span],
     ) -> Option<CallShapeIssue> {
         if let crate::ast::CanonicalExpressionKind::Call { callee, arguments } = &expression.kind
             && let crate::ast::CanonicalExpressionKind::Identifier(name) = &callee.kind
@@ -2095,8 +2206,9 @@ fn call_shape_issue(
                         .get(&name_key(name))
                         .map(|signature| (false, signature))
                 });
-            let has_empty_slot = name == "files_read_text_bounded"
-                && empty_bounded_calls.contains(&portable_span(&expression.range.start));
+            let has_empty_slot =
+                matches!(name.as_str(), "files_read_text_bounded" | "list_replace")
+                    && empty_builtin_calls.contains(&portable_span(&expression.range.start));
             if let Some((is_builtin, signature)) = resolved
                 && (has_empty_slot || arguments.len() != signature.params.len())
             {
@@ -2113,7 +2225,7 @@ fn call_shape_issue(
         let children = canonical_child_expressions(expression);
         children
             .into_iter()
-            .find_map(|child| walk(child, builtins, task_signatures, empty_bounded_calls))
+            .find_map(|child| walk(child, builtins, task_signatures, empty_builtin_calls))
     }
 
     let expressions: Vec<&crate::ast::ParsedExpression> = match &parsed.kind {
@@ -2126,7 +2238,7 @@ fn call_shape_issue(
             &expression.canonical,
             &builtins,
             task_signatures,
-            &empty_bounded_calls,
+            &empty_builtin_calls,
         )
     })
 }
@@ -2326,6 +2438,155 @@ struct CallArgumentTypeIssue {
     is_negative_uint_literal: bool,
 }
 
+fn checked_list_replace_type(
+    call: &crate::ast::CanonicalExpression,
+    arguments: &[crate::ast::CanonicalExpression],
+    signature: &TaskSignature,
+    scopes: &TypeScopeStack<TypeFact>,
+    field_types: &FieldTypeMap,
+) -> Result<Option<ListReplaceType>, Box<CallArgumentTypeIssue>> {
+    use crate::ast::CanonicalExpressionKind::{Identifier, UIntLiteral};
+    let [rows, index, incoming] = arguments else {
+        return Ok(None); // The arity probe owns this failure.
+    };
+    let direct_name = |argument| match &crate::resolve::list_replace_operand(argument)?.kind {
+        Identifier(name) => Some(name.clone()),
+        _ => None,
+    };
+    let direct_type =
+        |name: &Option<String>| scopes.lookup(name.as_deref()?).map(|fact| fact.type_text);
+    let observed = |name: Option<String>| {
+        name.map_or(CanonicalArgumentType::Unknown, CanonicalArgumentType::Named)
+    };
+    let issue = |argument_index, expected_type: &str, actual_type, is_negative_uint_literal| {
+        Err(Box::new(CallArgumentTypeIssue {
+            callee: "list_replace".to_string(),
+            is_builtin: true,
+            signature: signature.clone(),
+            argument_index,
+            expected_type: expected_type.to_string(),
+            actual_type,
+            call_span: call.range.start.clone(),
+            is_negative_uint_literal,
+        }))
+    };
+    let rows_name = direct_name(rows);
+    let rows_type = direct_type(&rows_name);
+    let Some((element, representation)) = rows_type
+        .as_deref()
+        .and_then(element_place::list_element_type)
+        .and_then(|element| {
+            list_replace_element(element, field_types, &mut Vec::new())
+                .map(|representation| (element, representation))
+        })
+    else {
+        return issue(
+            0,
+            "List T in a direct `change` binding",
+            observed(rows_type),
+            false,
+        );
+    };
+    let index = match &index.kind {
+        UIntLiteral(value) if i64::try_from(*value).is_ok() => {
+            ListReplaceIndex::Literal(*value as i64)
+        }
+        Identifier(name) if element_place::is_value_ident(name) => {
+            let actual = scopes.lookup(name).map(|fact| fact.type_text);
+            if actual.as_deref() != Some("UInt") {
+                return issue(1, "UInt", observed(actual), false);
+            }
+            ListReplaceIndex::Binding(name.clone())
+        }
+        _ if negative_int_literal_through_group(index) => {
+            return issue(1, "UInt", CanonicalArgumentType::NegativeIntLiteral, true);
+        }
+        _ => {
+            return issue(
+                1,
+                "a supported UInt literal or a direct UInt binding",
+                CanonicalArgumentType::Unknown,
+                false,
+            );
+        }
+    };
+    let incoming_name = direct_name(incoming);
+    let actual = direct_type(&incoming_name);
+    if actual.as_deref() != Some(element) {
+        return issue(2, element, observed(actual), false);
+    }
+    Ok(Some(ListReplaceType {
+        span: call.range.start.clone(),
+        rows: rows_name.expect("typed direct list binding"),
+        incoming: incoming_name.expect("typed direct incoming binding"),
+        index,
+        element: representation,
+    }))
+}
+
+fn list_replace_element(
+    ty: &str,
+    fields: &FieldTypeMap,
+    parents: &mut Vec<String>,
+) -> Option<ListReplaceElement> {
+    use ListReplaceElement::*;
+    Some(match ty {
+        "Int" => Int,
+        "UInt" => UInt,
+        "Bool" => Bool,
+        "Text" => Text,
+        "Unit" => Unit,
+        "Path" => Path,
+        _ if ty.eq_ignore_ascii_case("Transaction")
+            || ty.ends_with("Transaction")
+            || ty.contains(" from ") =>
+        {
+            return None;
+        }
+        _ => {
+            if let Some(element) = element_place::list_element_type(ty) {
+                return Some(List(Box::new(list_replace_element(
+                    element, fields, parents,
+                )?)));
+            }
+            let key = field_place::name_key(ty);
+            if parents.contains(&key) {
+                return None;
+            }
+            parents.push(key.clone());
+            let result = fields
+                .iter()
+                .filter(|((owner, _), _)| owner == &key)
+                .map(|((_, name), member)| {
+                    Some((name.clone(), list_replace_element(member, fields, parents)?))
+                })
+                .collect::<Option<Vec<_>>>();
+            parents.pop();
+            let result = result?;
+            if result.is_empty() {
+                return None;
+            }
+            Record(result)
+        }
+    })
+}
+
+fn list_replace_types(
+    parsed: &crate::ast::ParsedBodyStatement,
+    scopes: &TypeScopeStack<TypeFact>,
+    fields: &FieldTypeMap,
+) -> Vec<ListReplaceType> {
+    let signatures = builtin_task_signatures();
+    let signature = &signatures["list_replace"];
+    crate::resolve::list_replace_calls(std::slice::from_ref(parsed))
+        .filter_map(|(_, call, arguments)| {
+            checked_list_replace_type(call, arguments, signature, scopes, fields)
+                .ok()
+                .flatten()
+        })
+        .collect()
+}
+
 /// WO30 Item 2: the AST-driven argument-type probe (H0641). Runs after the
 /// arity probe so arity mismatches keep H0640 precedence: walks the
 /// statement's canonical expressions in pre-order; the first call whose
@@ -2369,33 +2630,45 @@ fn call_argument_type_issue(
             if let Some((is_builtin, signature)) = resolved
                 && arguments.len() == signature.params.len()
             {
-                for (argument_index, (argument, param)) in
-                    arguments.iter().zip(signature.params.iter()).enumerate()
-                {
-                    let actual =
-                        classify_argument_type(argument, scopes, task_returns, field_types);
-                    // WO30 Item 3: the H0642 probe runs before the H0641
-                    // compatibility check, so a negative literal against a
-                    // `UInt` parameter is exactly H0642.
-                    let is_negative_uint_literal = param.type_name.trim() == "UInt"
-                        && negative_int_literal_through_group(argument);
-                    if is_negative_uint_literal
-                        || !argument_type_compatible(
-                            &param.type_name,
-                            &actual,
-                            param.require_proven_type,
-                        )
+                if name == "list_replace" {
+                    if let Err(issue) = checked_list_replace_type(
+                        expression,
+                        arguments,
+                        signature,
+                        scopes,
+                        field_types,
+                    ) {
+                        return Some(*issue);
+                    }
+                } else {
+                    for (argument_index, (argument, param)) in
+                        arguments.iter().zip(signature.params.iter()).enumerate()
                     {
-                        return Some(CallArgumentTypeIssue {
-                            callee: name.clone(),
-                            is_builtin,
-                            signature: signature.clone(),
-                            argument_index,
-                            expected_type: param.type_name.clone(),
-                            actual_type: actual,
-                            call_span: expression.range.start.clone(),
-                            is_negative_uint_literal,
-                        });
+                        let actual =
+                            classify_argument_type(argument, scopes, task_returns, field_types);
+                        // WO30 Item 3: the H0642 probe runs before the H0641
+                        // compatibility check, so a negative literal against a
+                        // `UInt` parameter is exactly H0642.
+                        let is_negative_uint_literal = param.type_name.trim() == "UInt"
+                            && negative_int_literal_through_group(argument);
+                        if is_negative_uint_literal
+                            || !argument_type_compatible(
+                                &param.type_name,
+                                &actual,
+                                param.require_proven_type,
+                            )
+                        {
+                            return Some(CallArgumentTypeIssue {
+                                callee: name.clone(),
+                                is_builtin,
+                                signature: signature.clone(),
+                                argument_index,
+                                expected_type: param.type_name.clone(),
+                                actual_type: actual,
+                                call_span: expression.range.start.clone(),
+                                is_negative_uint_literal,
+                            });
+                        }
                     }
                 }
             }
@@ -2593,6 +2866,9 @@ fn infer_expression_type(
     if let Some((callee, _args)) = split_call(text) {
         if callee == "list_append" {
             return Some(type_fact("Unit", "list_append_builtin_v0"));
+        }
+        if callee == "list_replace" {
+            return Some(type_fact("Bool", "owned_list_replace_builtin_v0"));
         }
         return task_returns.get(&name_key(callee)).cloned();
     }

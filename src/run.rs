@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app_entry;
@@ -21,6 +22,7 @@ use crate::file_read::{
     FileReadAdapterError, FileReadLimit, HostFileLocalityAdapter, HostFileReadAdapter,
     OpenProgress, bind_walked_to_opened,
 };
+use crate::full_type_check::{ListReplaceElement, ListReplaceIndex, ListReplaceType};
 use crate::graph::is_meaningful_line_text;
 use crate::native_path::{LocalityEvidence, ValidatedNativePath, validate_native_path_lexical};
 use crate::native_program;
@@ -294,7 +296,22 @@ enum Value {
     List(Vec<Value>),
     Variant(String),
     Path(ValidatedNativePath),
-    Callable { target_definition_id: String },
+    Callable {
+        target_definition_id: String,
+    },
+    #[cfg(test)]
+    CloneSentinel(CloneSentinel),
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct CloneSentinel;
+
+#[cfg(test)]
+impl Clone for CloneSentinel {
+    fn clone(&self) -> Self {
+        panic!("list replacement cloned an unrelated element")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +359,15 @@ struct RuntimeBinding {
     linear: bool,
     view: Option<RuntimeView>,
     writable_alias_source: Option<String>,
+    storage_identity: Option<Rc<()>>,
+    list_replace_borrow: Option<RuntimeBorrow>,
+    list_replace_checked_type: Option<Rc<ListReplaceElement>>,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeBorrow {
+    root: Rc<()>,
+    at: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +408,9 @@ impl RuntimeBinding {
             linear: false,
             view: None,
             writable_alias_source: None,
+            storage_identity: None,
+            list_replace_borrow: None,
+            list_replace_checked_type: None,
         }
     }
 
@@ -396,6 +425,9 @@ impl RuntimeBinding {
             linear,
             view: None,
             writable_alias_source: None,
+            storage_identity: None,
+            list_replace_borrow: None,
+            list_replace_checked_type: None,
         }
     }
 
@@ -410,6 +442,9 @@ impl RuntimeBinding {
             linear,
             view: None,
             writable_alias_source: None,
+            storage_identity: None,
+            list_replace_borrow: None,
+            list_replace_checked_type: None,
         }
     }
 
@@ -424,6 +459,9 @@ impl RuntimeBinding {
             linear: false,
             view: None,
             writable_alias_source: Some(source_place),
+            storage_identity: None,
+            list_replace_borrow: None,
+            list_replace_checked_type: None,
         }
     }
 
@@ -443,6 +481,9 @@ impl RuntimeBinding {
                 invalidated_by: None,
             }),
             writable_alias_source: None,
+            storage_identity: None,
+            list_replace_borrow: None,
+            list_replace_checked_type: None,
         }
     }
 }
@@ -462,8 +503,9 @@ type DisplacedBindings = BTreeMap<String, Option<RuntimeBinding>>;
 
 #[derive(Debug, Clone)]
 struct ActiveIteration {
-    root: String,
+    root: Option<String>,
     span: Span,
+    binding: Option<Rc<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -940,6 +982,64 @@ fn run_program_with_admission(
     adapters: RunAdapters<'_>,
     check_standalone_addition: bool,
 ) -> Result<RunReport, Vec<DiagnosticOccurrence>> {
+    let mut replacement_sites = Vec::new();
+    let mut list_replace = ownership_check::list_replace_admission(program);
+    if list_replace.has_sites() || !list_replace.diagnostics.is_empty() {
+        // Explicit entry normally skips full-type admission. This builtin
+        // uses the same checked types before either interpreter entry runs.
+        let mut diagnostics = crate::resolve::check_stage_diagnostics(program, &[]);
+        if !diagnostics
+            .iter()
+            .any(|item| item.severity == crate::diagnostic::Severity::Error)
+        {
+            diagnostics.extend(type_check::check_stage_diagnostics(program, &diagnostics));
+        }
+        if !diagnostics
+            .iter()
+            .any(|item| item.severity == crate::diagnostic::Severity::Error)
+        {
+            match crate::full_type_check::check_stage_outcome(program, &diagnostics, false) {
+                Ok(outcome) => {
+                    diagnostics.extend(outcome.diagnostics);
+                    replacement_sites = outcome.list_replace_types;
+                }
+                Err(message) => {
+                    return Ok(RunReport {
+                        outcome: RunOutcome::Trap(message),
+                        app_failure: None,
+                        diagnostics: Vec::new(),
+                        authority_events: Vec::new(),
+                    });
+                }
+            }
+        }
+        diagnostics.retain(|item| item.severity == crate::diagnostic::Severity::Error);
+        if diagnostics.is_empty() {
+            diagnostics.append(&mut list_replace.diagnostics);
+            if diagnostics.is_empty()
+                && let Some(span) = list_replace.untyped_site(&replacement_sites)
+            {
+                diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::INVALID_CALL_ARGUMENT_TYPE,
+                    "checked operand types are unavailable for list_replace",
+                    Some(span.clone()),
+                ));
+            }
+            if diagnostics.is_empty()
+                && let Some(diagnostic) = list_replace.invalid_literal(&replacement_sites)
+            {
+                diagnostics.push(diagnostic);
+            }
+        }
+        if !diagnostics.is_empty() {
+            return Ok(RunReport {
+                outcome: RunOutcome::PreflightRejected,
+                app_failure: None,
+                diagnostics,
+                authority_events: Vec::new(),
+            });
+        }
+    }
     let output_policies = output_policy_map(capability_root::output_policy_facts(program));
     let replay_policies = replay_policy_map(capability_root::replay_policy_facts(program));
     let file_policies = file_policy_map(capability_root::file_policy_facts(program));
@@ -963,6 +1063,8 @@ fn run_program_with_admission(
         predicate_analysis,
         diagnostics: RefCell::new(Vec::new()),
         diagnostic_occurrences: RefCell::new(diagnostic_occurrence_collector),
+        list_replace: replacement_sites,
+        list_replace_ownership: list_replace,
         active_iterations: RefCell::new(Vec::new()),
         active_app: RefCell::new(None),
         grant_policy,
@@ -1881,6 +1983,8 @@ fn classified_read_stderr_line(
 }
 
 struct Interpreter<'program, 'output> {
+    list_replace: Vec<ListReplaceType>,
+    list_replace_ownership: ownership_check::ListReplaceAdmission,
     program: &'program Program,
     callable_analysis: Arc<CallableAnalysis>,
     predicate_analysis: Arc<predicate::PredicateAnalysis>,
@@ -2161,10 +2265,9 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 .callable_analysis
                 .definition_id_for_span(&param.span)
                 .map(str::to_string);
-            env.insert(
-                param.name.clone(),
-                RuntimeBinding::parameter(value, param.permission, definition_id),
-            );
+            let mut binding = RuntimeBinding::parameter(value, param.permission, definition_id);
+            self.certify_replacement_binding(&mut binding, &param.name, &param.span)?;
+            env.insert(param.name.clone(), binding);
         }
 
         if !self.evaluate_contract_section(task, "needs", ContractKind::Needs, &mut env)? {
@@ -2608,8 +2711,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     ));
                 };
 
-                let active_iteration = iteration_root(collection_expr.trim())
-                    .map(|root| self.push_active_iteration(root, line.span.clone()));
+                let root = iteration_root(collection_expr.trim());
+                let derived = self.list_replace_ownership.iteration_source(&line.span);
+                let active_iteration = root.is_some() || derived.is_some();
+                if active_iteration {
+                    self.push_active_iteration(root, derived, line.span.clone(), env);
+                }
                 let name = name.trim();
                 let previous = env.get(name).cloned();
                 let mut result = Ok(Flow::Continue);
@@ -2622,7 +2729,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                     }
                 }
                 restore_binding(env, name, previous);
-                if active_iteration.is_some() {
+                if active_iteration {
                     self.pop_active_iteration();
                 }
                 let flow = result?;
@@ -2732,7 +2839,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             return Err(format!("binding `{rest}` is missing a name"));
         }
         let expr = expr.trim();
-        let binding = if !mutable
+        let mut binding = if !mutable
             && let Some(alias) = writable_field_alias::exact_binding_text(&format!("let {rest}"))
         {
             let source_root = place_root(&alias.source_place);
@@ -2758,6 +2865,30 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 RuntimeBinding::local(value, linear)
             }
         };
+        if !self.list_replace.is_empty() {
+            if mutable {
+                self.certify_replacement_binding(&mut binding, name, span)?;
+            }
+            let source = binding
+                .view
+                .as_ref()
+                .map(|view| view.source_place.as_str())
+                .or(binding.writable_alias_source.as_deref())
+                .or_else(|| self.list_replace_ownership.borrow_source(span));
+            if let Some(source) = source {
+                let root = place_root(source);
+                let identity = Self::replace_storage_identity(env, &root).ok_or_else(|| {
+                    format!(
+                        "{}: could not identify the source of the local view",
+                        location(span)
+                    )
+                })?;
+                binding.list_replace_borrow = Some(RuntimeBorrow {
+                    root: identity,
+                    at: span.clone(),
+                });
+            }
+        }
         if let Some(displaced) = displaced {
             // Keep the binding displaced by the first executed declaration in this scope.
             displaced
@@ -3123,6 +3254,9 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             }
             if callee == "list_append" {
                 return self.eval_list_append(args, env, span, task_name);
+            }
+            if callee == "list_replace" {
+                return self.eval_list_replace(args, env, span, task_name);
             }
             if callee == "old" {
                 let key = format!("old({})", args.trim());
@@ -4679,6 +4813,15 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         let Some(binding) = env.get_mut(&root) else {
             return Err(format!("cannot append to unknown list `{root}`"));
         };
+        if let Some(ListReplaceElement::List(element)) =
+            binding.list_replace_checked_type.as_deref()
+            && !list_replace_representation_matches(&item, element, true)
+        {
+            return Err(format!(
+                "{}: append would invalidate the checked element type of `{root}`",
+                location(span)
+            ));
+        }
         let Value::List(values) = &mut binding.value else {
             return Err(format!("`{root}` is not a list"));
         };
@@ -4687,6 +4830,166 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         binding.moved_by = None;
         invalidate_element_views_for_growth(env, &root, span);
         Ok(Evaluated::Value(Value::Unit))
+    }
+
+    fn eval_list_replace(
+        &self,
+        args: &str,
+        env: &mut Env,
+        span: &Span,
+        task_name: &str,
+    ) -> Result<Evaluated, String> {
+        let failure = |message: &str| format!("{}: list_replace: {message}", location(span));
+        let arguments = typed_failure::split_call_arguments(args);
+        let [rows, index, incoming] = arguments.as_slice() else {
+            return Err(failure("expected three arguments"));
+        };
+        let direct = |argument: &str| {
+            strip_keyword(argument.trim(), "change")
+                .filter(|binding| element_place::is_value_ident(binding))
+                .map(str::to_string)
+        };
+        let rows =
+            direct(rows).ok_or_else(|| failure("expected a direct `change` list binding"))?;
+        let incoming = direct(incoming)
+            .ok_or_else(|| failure("expected a direct `change` incoming binding"))?;
+        if rows == incoming || typed_failure::has_stray_empty_argument(args) {
+            return Err(failure(
+                "checked ownership admission is unavailable for these operands",
+            ));
+        }
+        let index = index.trim();
+        let typed_index = if element_place::is_value_ident(index) {
+            ListReplaceIndex::Binding(index.to_string())
+        } else if index.bytes().all(|byte| byte.is_ascii_digit()) {
+            ListReplaceIndex::Literal(
+                index
+                    .parse::<i64>()
+                    .map_err(|_| failure("the literal exceeds the interpreter UInt range"))?,
+            )
+        } else {
+            return Err(failure("expected a UInt literal or a direct UInt binding"));
+        };
+        let site = self
+            .list_replace
+            .iter()
+            .find(|site| {
+                site.span.line == span.line
+                    && same_source_file(&site.span.file, &span.file)
+                    && site.rows == rows
+                    && site.incoming == incoming
+                    && site.index == typed_index
+            })
+            .ok_or_else(|| {
+                failure("checked ownership and types are unavailable for these operands")
+            })?;
+        let expired = self
+            .list_replace_ownership
+            .expired_borrows(site)
+            .ok_or_else(|| {
+                failure("checked borrow lifetimes are unavailable for these operands")
+            })?;
+
+        let check_binding = |name: &str, consumes: bool| {
+            self.ensure_can_set(env, name, name, span, task_name)?;
+            let binding = &env[name];
+            if binding.linear
+                || binding.view.is_some()
+                || binding.writable_alias_source.is_some()
+                || !(binding.permission == RuntimePermission::Local
+                    || consumes && binding.permission == RuntimePermission::Consume)
+            {
+                return Err(failure("both operands must be ordinary owned bindings"));
+            }
+            if let Some(id) = &binding.storage_identity {
+                if self.active_iterations.borrow().iter().any(|iteration| {
+                    iteration
+                        .binding
+                        .as_ref()
+                        .is_some_and(|root| Rc::ptr_eq(root, id))
+                }) {
+                    return Err(failure("an operand is being iterated"));
+                }
+                if env
+                    .values()
+                    .filter_map(|value| value.list_replace_borrow.as_ref())
+                    .any(|borrow| {
+                        Rc::ptr_eq(&borrow.root, id)
+                            && !expired.iter().any(|at| same_span_identity(at, &borrow.at))
+                    })
+                {
+                    return Err(failure("an operand has a live view or alias"));
+                }
+            }
+            Ok(binding)
+        };
+        let rows_binding = check_binding(&rows, true)?;
+        let incoming_binding = check_binding(&incoming, false)?;
+        let Value::List(values) = &rows_binding.value else {
+            return Err(failure("the checked list binding does not contain a list"));
+        };
+        if !matches!(rows_binding.list_replace_checked_type.as_deref(),
+            Some(ListReplaceElement::List(element)) if element.as_ref() == &site.element)
+            || incoming_binding.list_replace_checked_type.as_deref() != Some(&site.element)
+        {
+            return Err(failure(
+                "the operands do not carry their checked binding representations",
+            ));
+        }
+        if !list_replace_representation_matches(&incoming_binding.value, &site.element, false) {
+            return Err(failure(
+                "incoming value does not have the checked element representation",
+            ));
+        }
+        let index = if let ListReplaceIndex::Binding(_) = typed_index {
+            let Some(binding) = env.get(index) else {
+                return Err(failure("the checked index binding is missing"));
+            };
+            if binding.moved_at.is_some()
+                || binding.writable_alias_source.is_some()
+                || binding
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.invalidated_by.is_some())
+            {
+                return Err(failure("the checked index binding cannot be read"));
+            }
+            let Value::Int(value) = binding.value else {
+                return Err(failure("the checked index binding is not UInt"));
+            };
+            value
+        } else {
+            let ListReplaceIndex::Literal(value) = typed_index else {
+                unreachable!()
+            };
+            value
+        };
+        if index < 0 {
+            return Err(failure("the checked UInt index is negative"));
+        }
+        let Some(offset) = usize::try_from(index)
+            .ok()
+            .filter(|offset| *offset < values.len())
+        else {
+            return Ok(Evaluated::Value(Value::Bool(false)));
+        };
+        if !list_replace_representation_matches(&values[offset], &site.element, false) {
+            return Err(failure(
+                "selected value does not have the checked element representation",
+            ));
+        }
+
+        // Everything that can refuse runs above. Move the incoming value
+        // out temporarily, exchange the checked slot, and restore the
+        // displaced value without evaluating or copying either operand.
+        let incoming_value =
+            std::mem::replace(&mut env.get_mut(&incoming).unwrap().value, Value::Unit);
+        let Value::List(values) = &mut env.get_mut(&rows).unwrap().value else {
+            unreachable!()
+        };
+        let displaced = std::mem::replace(&mut values[offset], incoming_value);
+        env.get_mut(&incoming).unwrap().value = displaced;
+        Ok(Evaluated::Value(Value::Bool(true)))
     }
 
     fn eval_slice_until(
@@ -4751,10 +5054,68 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         Ok(Evaluated::Value(Value::Int(values.len() as i64)))
     }
 
-    fn push_active_iteration(&self, root: String, span: Span) {
-        self.active_iterations
-            .borrow_mut()
-            .push(ActiveIteration { root, span });
+    fn push_active_iteration(
+        &self,
+        root: Option<String>,
+        derived: Option<&str>,
+        span: Span,
+        env: &mut Env,
+    ) {
+        let binding = if !self.list_replace.is_empty() {
+            derived
+                .or(root.as_deref())
+                .and_then(|name| Self::replace_storage_identity(env, name))
+        } else {
+            None
+        };
+        self.active_iterations.borrow_mut().push(ActiveIteration {
+            root,
+            span,
+            binding,
+        });
+    }
+
+    fn replace_storage_identity(env: &mut Env, name: &str) -> Option<Rc<()>> {
+        let binding = env.get_mut(name)?;
+        if let Some(borrow) = &binding.list_replace_borrow {
+            return Some(borrow.root.clone());
+        }
+        Some(
+            binding
+                .storage_identity
+                .get_or_insert_with(|| Rc::new(()))
+                .clone(),
+        )
+    }
+
+    fn certify_replacement_binding(
+        &self,
+        binding: &mut RuntimeBinding,
+        name: &str,
+        span: &Span,
+    ) -> Result<(), String> {
+        let expected = self.list_replace.iter().find_map(|site| {
+            let [rows, incoming] = self.list_replace_ownership.binding_sites(site)?;
+            let matches = |(definition, candidate): (&Span, &str)| {
+                candidate == name
+                    && definition.line == span.line
+                    && same_source_file(&definition.file, &span.file)
+            };
+            if matches(rows) {
+                return Some(ListReplaceElement::List(Box::new(site.element.clone())));
+            }
+            matches(incoming).then(|| site.element.clone())
+        });
+        if let Some(expected) = expected {
+            if !list_replace_representation_matches(&binding.value, &expected, true) {
+                return Err(format!(
+                    "{}: binding `{name}` does not have its checked list_replace representation",
+                    location(span)
+                ));
+            }
+            binding.list_replace_checked_type = Some(Rc::new(expected));
+        }
+        Ok(())
     }
 
     fn pop_active_iteration(&self) {
@@ -4766,7 +5127,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             .borrow()
             .iter()
             .rev()
-            .find(|iteration| iteration.root == root)
+            .find(|iteration| iteration.root.as_deref() == Some(root))
             .map(|iteration| iteration.span.clone())
     }
 
@@ -4908,6 +5269,25 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         let Some(binding) = env.get_mut(&root) else {
             return Err(format!("cannot set unknown place `{place}`"));
         };
+        if let Some(expected) = binding.list_replace_checked_type.as_deref() {
+            let expected = if let Some((_, name)) = field_place::split_field_place(place) {
+                let ListReplaceElement::Record(fields) = expected else {
+                    return Err(format!("`{root}` has no checked record representation"));
+                };
+                fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, field)| field)
+                    .ok_or_else(|| format!("`{place}` has no checked field representation"))?
+            } else {
+                expected
+            };
+            if !list_replace_representation_matches(&value, expected, true) {
+                return Err(format!(
+                    "write to `{place}` would invalidate its checked list_replace representation"
+                ));
+            }
+        }
         if let Some((_root, field)) = field_place::split_field_place(place) {
             let Value::Record(fields) = &mut binding.value else {
                 return Err(format!("`{root}` is not a record"));
@@ -5620,6 +6000,8 @@ fn display_value(value: &Value) -> Result<String, String> {
         Value::Callable { .. } => {
             Err("runtime callable handles have no display surface".to_string())
         }
+        #[cfg(test)]
+        Value::CloneSentinel(_) => Err("clone sentinel has no display surface".to_string()),
         Value::List(values) => {
             let body = values
                 .iter()
@@ -5650,6 +6032,39 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Variant(_) => "variant",
         Value::Path(_) => "opaque Path",
         Value::Callable { .. } => "runtime callable handle",
+        #[cfg(test)]
+        Value::CloneSentinel(_) => "clone sentinel",
+    }
+}
+
+fn list_replace_representation_matches(
+    value: &Value,
+    expected: &ListReplaceElement,
+    check_list_items: bool,
+) -> bool {
+    use ListReplaceElement as Element;
+    match (value, expected) {
+        (Value::Int(value), Element::UInt) => *value >= 0,
+        (Value::Int(_), Element::Int)
+        | (Value::Bool(_), Element::Bool)
+        | (Value::Text(_), Element::Text)
+        | (Value::Unit, Element::Unit)
+        | (Value::Path(_), Element::Path) => true,
+        (Value::List(values), Element::List(element)) => {
+            !check_list_items
+                || values
+                    .iter()
+                    .all(|value| list_replace_representation_matches(value, element, true))
+        }
+        (Value::Record(fields), Element::Record(expected)) => {
+            fields.len() == expected.len()
+                && expected.iter().all(|(name, member)| {
+                    fields.get(name).is_some_and(|field| {
+                        list_replace_representation_matches(field, member, check_list_items)
+                    })
+                })
+        }
+        _ => false,
     }
 }
 
@@ -6910,6 +7325,8 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         .map_err(|error| format!("diagnostic invariant failure: {error:?}"))?;
         Ok(super::Interpreter {
             program,
+            list_replace: Vec::new(),
+            list_replace_ownership: Default::default(),
             callable_analysis: crate::callable::analyze_program(program),
             predicate_analysis: crate::predicate::analyze_program(program),
             diagnostics: std::cell::RefCell::new(Vec::new()),
@@ -6940,6 +7357,114 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
             active_callable_applications: std::cell::RefCell::new(Vec::new()),
             authority_events: std::cell::RefCell::new(Vec::new()),
         })
+    }
+
+    #[test]
+    fn list_replace_checked_dispatch_preserves_storage_without_cloning() {
+        use super::{CloneSentinel, Env, Evaluated, RuntimeBinding, Value};
+        let program = fixture_program(
+            "replace_storage.hum",
+            r#"task replace_at(index: UInt) -> Bool {
+  does:
+    change rows: List UInt = [1]
+    change incoming: UInt = 42
+    return list_replace(change rows, index, change incoming)
+}
+"#,
+        );
+        let authority = runtime_occurrence_authority(&program).unwrap();
+        let checked = crate::full_type_check::check_stage_outcome(&program, &[], false).unwrap();
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let ownership = crate::ownership_check::list_replace_admission(&program);
+        assert!(
+            ownership.diagnostics.is_empty(),
+            "{:?}",
+            ownership.diagnostics
+        );
+        assert!(
+            ownership
+                .untyped_site(&checked.list_replace_types)
+                .is_none()
+        );
+        assert_eq!(checked.list_replace_types.len(), 1);
+        let mut output = RecordingOutput::default();
+        let mut replay = RecordingReplay::new(&[]);
+        let mut files = CountingFileRead::default();
+        let mut locality = CountingLocality::default();
+        let policy = OperatorGrantPolicy::default();
+        let mut interpreter = test_interpreter(
+            &program,
+            &authority,
+            &policy,
+            RunAdapters {
+                output: &mut output,
+                replay: &mut replay,
+                file: &mut files,
+                file_locality: &mut locality,
+            },
+        )
+        .unwrap();
+        interpreter.list_replace = checked.list_replace_types;
+        interpreter.list_replace_ownership = ownership;
+
+        let mut rows = (0..8192).map(Value::Int).collect::<Vec<_>>();
+        rows[10] = Value::CloneSentinel(CloneSentinel);
+        let storage = rows.as_ptr();
+        let capacity = rows.capacity();
+        let mut env = Env::from([
+            (
+                "rows".into(),
+                RuntimeBinding::mutable_local(Value::List(rows), false),
+            ),
+            (
+                "incoming".into(),
+                RuntimeBinding::mutable_local(Value::Int(42), false),
+            ),
+            (
+                "index".into(),
+                RuntimeBinding::local(Value::Int(4096), false),
+            ),
+        ]);
+        env.get_mut("rows").unwrap().list_replace_checked_type = Some(std::rc::Rc::new(
+            super::ListReplaceElement::List(Box::new(super::ListReplaceElement::UInt)),
+        ));
+        env.get_mut("incoming").unwrap().list_replace_checked_type =
+            Some(std::rc::Rc::new(super::ListReplaceElement::UInt));
+        let span = &interpreter.list_replace[0].span;
+        let replace = |env: &mut Env| {
+            interpreter.eval_expr(
+                "list_replace(change rows, index, change incoming)",
+                env,
+                span,
+                "replace_at",
+            )
+        };
+        let inspect = |env: &Env, selected, incoming| {
+            let Value::List(rows) = &env["rows"].value else {
+                panic!("list representation changed")
+            };
+            assert_eq!(rows.as_ptr(), storage);
+            assert_eq!(rows.capacity(), capacity);
+            assert_eq!(rows.len(), 8192);
+            for (index, row) in rows.iter().enumerate() {
+                match index {
+                    10 => assert_eq!(*row, Value::CloneSentinel(CloneSentinel)),
+                    4096 => assert_eq!(*row, Value::Int(selected)),
+                    _ => assert_eq!(*row, Value::Int(index as i64)),
+                }
+            }
+            assert_eq!(env["incoming"].value, incoming);
+        };
+        assert_eq!(replace(&mut env), Ok(Evaluated::Value(Value::Bool(true))));
+        inspect(&env, 42, Value::Int(4096));
+        assert_eq!(replace(&mut env), Ok(Evaluated::Value(Value::Bool(true))));
+        inspect(&env, 4096, Value::Int(42));
+        env.get_mut("index").unwrap().value = Value::Int(i64::MAX);
+        assert_eq!(replace(&mut env), Ok(Evaluated::Value(Value::Bool(false))));
+        inspect(&env, 4096, Value::Int(42));
+        env.get_mut("incoming").unwrap().value = Value::Int(-1);
+        assert!(replace(&mut env).unwrap_err().contains("incoming value"));
+        inspect(&env, 4096, Value::Int(-1));
     }
 
     fn probe_corrupted_moved_state_branches<'output>(

@@ -453,6 +453,7 @@ fn run() -> Result<ExitCode, String> {
     // parse, source_check (check.rs per-file), and app_entry always ran to
     // produce `loaded`; later stages are pushed as they actually run.
     let track_check_stages = options.command == "check";
+    let mut list_replace_types = Vec::new();
     let mut check_stages: Vec<&'static str> = Vec::new();
     if track_check_stages {
         // Decision 0030 (Codex review): the `stages` list reflects actual
@@ -536,6 +537,7 @@ fn run() -> Result<ExitCode, String> {
             options.single_file_input && loaded.has_single_resolved_app_entry,
         )?;
         diagnostics.extend(outcome.diagnostics);
+        list_replace_types = outcome.list_replace_types;
         check_stages.push("full_type_check");
     }
     validate_aq_diagnostic_occurrences(&program, &diagnostics, &diagnostic_occurrences)?;
@@ -584,6 +586,28 @@ fn run() -> Result<ExitCode, String> {
             &program,
             &mut diagnostic_occurrences,
         )?);
+    }
+    if options.command == "check"
+        && !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        let admission = ownership_check::list_replace_admission(&program);
+        if admission.diagnostics.is_empty()
+            && let Some(span) = admission.untyped_site(&list_replace_types)
+        {
+            diagnostics.push(Diagnostic::error(
+                DiagnosticCode::INVALID_CALL_ARGUMENT_TYPE,
+                "checked operand types are unavailable for list_replace",
+                Some(span.clone()),
+            ));
+        }
+        if admission.diagnostics.is_empty()
+            && let Some(diagnostic) = admission.invalid_literal(&list_replace_types)
+        {
+            diagnostics.push(diagnostic);
+        }
+        diagnostics.extend(admission.diagnostics);
     }
     let has_errors = diagnostics
         .iter()
