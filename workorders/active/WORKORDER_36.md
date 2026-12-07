@@ -2,7 +2,7 @@
 
 Date: 2026-12-05
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate implementation approval.
+Status: ACTIVE — Item A completed in PR #112.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
 Accepted draft SHA-256: 1715c141e23d1d6ea9840f42dd8b990f3484904564403a5a9a1809f69e267a7f.
@@ -205,8 +205,21 @@ blocked result and has SHA-256
 
 ## Current authorization gate
 
-Ocean approved the H0013 allocation and preparation of this record-only
-rotation in scratch. The rotation requires exact-patch review and separate
-commit and publication authority. Item A is pending a separate implementation
-go signal. This record authorizes no compiler or application changes.
+Item A shipped in PR #112 at head
+`94ffcb5099c7e399f0ffc6e5cc5a39c527c15b0d`.
+Merge commit `3a25ed867a7adc394cbaf321451ea0fb4f213645` matches reviewed tree
+`b3b3a287a7916cd9c71a9cc2ab60d6474623b586`.
+
+PR Full `47601523410/1` passed on Windows and Ubuntu for integration
+`3abaa5c31778facf7c14136a1707bb191e652559`. Windows main job `145930676571`
+recorded the PowerShell 5.1 phase completion, focused capture test pass,
+and split Full footer. GitHub Actions App `15368` published the passing
+`Hum required validation` check `145939643841`.
+
+Post-merge CI `47604726731/1` passed Full on the merge commit on Windows
+(job `145940648438`) and Ubuntu (job `145940648250`). Ubuntu's exhaustive
+canonical-seal evidence passed. Laptop Full remained blocked by the existing
+Windows PowerShell 5.1 execution policy under the landed amendment.
+
+Item A is complete. WO36 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
