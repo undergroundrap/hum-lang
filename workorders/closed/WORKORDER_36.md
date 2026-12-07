@@ -1,7 +1,6 @@
 # Hum Work Order 36 — Reject direct indexed assignment at its target
 
 Date: 2026-12-05
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #112.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
