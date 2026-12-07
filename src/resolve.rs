@@ -6,7 +6,7 @@ use crate::ast::{
     ParsedBinaryOperator, ParsedBodyStatement, ParsedBodyStatementKind, Program, Section, Task,
     TypeSyntaxKind,
 };
-use crate::core_body;
+use crate::core_body::{self, BodyStatement};
 use crate::diagnostic::{
     Diagnostic, DiagnosticCode, DiagnosticOccurrence, DiagnosticOccurrenceSet, Severity, Span,
 };
@@ -38,6 +38,7 @@ struct ResolveReport {
     references: Vec<ResolveReference>,
     call_occurrences: Vec<ResolveCallOccurrenceSummary>,
     item_node_by_definition_id: BTreeMap<String, String>,
+    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
     diagnostics: Vec<ResolverDiagnostic>,
     diagnostic_occurrences: DiagnosticOccurrenceSet,
 }
@@ -412,6 +413,7 @@ struct ResolverContext<'program> {
     callable_parameter_definition_ids: BTreeSet<String>,
     task_definition_ids_by_name: BTreeMap<String, Vec<String>>,
     item_node_by_definition_id: BTreeMap<String, String>,
+    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
 }
 
 pub fn resolve_has_errors(program: &Program, source_diagnostics: &[Diagnostic]) -> bool {
@@ -574,6 +576,7 @@ pub(crate) struct CallableResolverSummaries<'program> {
     pub(crate) references: Vec<ResolveReferenceSummary>,
     program: &'program Program,
     item_node_by_definition_id: BTreeMap<String, String>,
+    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
 }
 
 impl CallableResolverSummaries<'_> {
@@ -581,16 +584,32 @@ impl CallableResolverSummaries<'_> {
         let task_node = semantic_task_identity(self.program, task);
         definition_id_for_task_node(&task_node, &self.item_node_by_definition_id)
     }
+
+    pub(crate) fn retained_body(&self, section: &Section) -> Option<&[BodyStatement]> {
+        // The Program borrow keeps these exact Section addresses live for the handoff.
+        self.retained_bodies
+            .get(&(std::ptr::from_ref(section) as usize))
+            .and_then(Option::as_deref)
+    }
 }
 
 pub(crate) fn resolve_callable_summaries(program: &Program) -> CallableResolverSummaries<'_> {
-    let report = build_report(program, &[]);
+    resolve_callable_summaries_retaining(program, &[])
+}
+
+pub(crate) fn resolve_callable_summaries_retaining<'program>(
+    program: &'program Program,
+    sections: &[&'program Section],
+) -> CallableResolverSummaries<'program> {
+    let report =
+        build_report_retaining(program, &[], &DiagnosticOccurrenceSet::default(), sections);
     CallableResolverSummaries {
         definitions: definition_summaries(&report),
         scopes: scope_summaries(&report),
         references: reference_summaries(&report),
         program,
         item_node_by_definition_id: report.item_node_by_definition_id,
+        retained_bodies: report.retained_bodies,
     }
 }
 
@@ -1048,8 +1067,21 @@ fn build_report_with_source(
     source_diagnostics: &[Diagnostic],
     source_occurrences: &DiagnosticOccurrenceSet,
 ) -> ResolveReport {
+    build_report_retaining(program, source_diagnostics, source_occurrences, &[])
+}
+
+fn build_report_retaining(
+    program: &Program,
+    source_diagnostics: &[Diagnostic],
+    source_occurrences: &DiagnosticOccurrenceSet,
+    sections: &[&Section],
+) -> ResolveReport {
     retain_legacy_call_projection_api_compatibility();
     let mut context = ResolverContext::new(program);
+    context.retained_bodies = sections
+        .iter()
+        .map(|&section| (std::ptr::from_ref(section) as usize, None))
+        .collect();
     let mut file_scopes = Vec::new();
     for (file_index, file) in program.files.iter().enumerate() {
         let file_scope = context.add_scope(ScopeInput {
@@ -1128,6 +1160,7 @@ fn build_report_with_source(
         references: context.references,
         call_occurrences: context.call_occurrences,
         item_node_by_definition_id: context.item_node_by_definition_id,
+        retained_bodies: context.retained_bodies,
         diagnostics: context.diagnostics,
         diagnostic_occurrences,
     }
@@ -1161,6 +1194,7 @@ impl<'program> ResolverContext<'program> {
             callable_parameter_definition_ids: BTreeSet::new(),
             task_definition_ids_by_name: BTreeMap::new(),
             item_node_by_definition_id: BTreeMap::new(),
+            retained_bodies: BTreeMap::new(),
         }
     }
 
@@ -1462,6 +1496,10 @@ impl<'program> ResolverContext<'program> {
                     &canonical_body,
                     &statement_scopes,
                 );
+            }
+            let section_address = std::ptr::from_ref(section) as usize;
+            if let Some(retained) = self.retained_bodies.get_mut(&section_address) {
+                *retained = Some(body.statements);
             }
         }
     }

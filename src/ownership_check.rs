@@ -172,7 +172,12 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
     if bodies.is_empty() {
         return admission;
     }
-    let resolver = resolve::resolve_callable_summaries(program);
+    let task_sections: Vec<_> = bodies
+        .iter()
+        .filter(|(item, _)| matches!(item, Item::Task(_)))
+        .map(|(_, section)| *section)
+        .collect();
+    let resolver = resolve::resolve_callable_summaries_retaining(program, &task_sections);
     let mut returned_views = BTreeMap::new();
     fn collect_returned_views(
         items: &[Item],
@@ -209,13 +214,33 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
         if calls.is_empty() {
             continue;
         }
-        let body = core_body::analyze_does_section(
+        if !matches!(item, Item::Task(_)) {
+            // A call outside a task always refuses. Authenticate the originating
+            // section before reporting it, without building ownership flow facts.
             program
                 .canonical_core_expectation(item, section)
-                .expect("live list replacement body must have parser authority"),
-        );
-        let facts =
-            ListReplaceBody::new(&parsed, &body.statements, &resolver, item, &returned_views);
+                .expect("live list replacement body must have parser authority")
+                .validate()
+                .expect("canonical Core section authority invariant failed before construction");
+            admission
+                .diagnostics
+                .extend(calls.into_iter().map(|(_, call, arguments)| {
+                    if arguments.len() == 3 {
+                        Diagnostic::error(
+                            DiagnosticCode::UNSUPPORTED_WRITABLE_ALIAS,
+                            "list_replace requires an owning task body",
+                            Some(call.range.start.clone()),
+                        )
+                    } else {
+                        list_replace_arity_error(call)
+                    }
+                }));
+            continue;
+        }
+        let statements = resolver
+            .retained_body(section)
+            .expect("live list replacement task must have a validated resolver body");
+        let facts = ListReplaceBody::new(&parsed, statements, &resolver, &returned_views);
         admission.borrow_sources.extend(
             facts
                 .views
@@ -237,6 +262,14 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
     admission
 }
 
+fn list_replace_arity_error(call: &CanonicalExpression) -> Diagnostic {
+    Diagnostic::error(
+        DiagnosticCode::INVALID_CALL_ARITY,
+        "list_replace requires exactly three arguments",
+        Some(call.range.start.clone()),
+    )
+}
+
 struct ListReplaceView<'a> {
     root: Option<&'a ResolveDefinitionSummary>,
     binding: &'a ResolveDefinitionSummary,
@@ -248,7 +281,6 @@ struct ListReplaceView<'a> {
 struct ListReplaceBody<'a> {
     parsed: &'a [ParsedBodyStatement],
     resolver: &'a CallableResolverSummaries<'a>,
-    item: &'a Item,
     moves: Vec<(usize, &'a ResolveDefinitionSummary)>,
     loops: Vec<(usize, usize)>,
     flow: Vec<[Option<usize>; 2]>,
@@ -263,7 +295,6 @@ impl<'a> ListReplaceBody<'a> {
         parsed: &'a [ParsedBodyStatement],
         statements: &[BodyStatement],
         resolver: &'a CallableResolverSummaries<'a>,
-        item: &'a Item,
         returned_views: &BTreeMap<String, Option<usize>>,
     ) -> Self {
         let loops: Vec<_> = statements
@@ -385,7 +416,6 @@ impl<'a> ListReplaceBody<'a> {
         Self {
             parsed,
             resolver,
-            item,
             moves,
             loops,
             flow,
@@ -406,16 +436,8 @@ impl<'a> ListReplaceBody<'a> {
             |code, message| Diagnostic::error(code, message, Some(call.range.start.clone()));
         let unsupported = |message| reason(DiagnosticCode::UNSUPPORTED_WRITABLE_ALIAS, message);
         let [rows, offset, incoming] = arguments else {
-            return Err(reason(
-                DiagnosticCode::INVALID_CALL_ARITY,
-                "list_replace requires exactly three arguments".into(),
-            ));
+            return Err(list_replace_arity_error(call));
         };
-        if !matches!(self.item, Item::Task(_)) {
-            return Err(unsupported(
-                "list_replace requires an owning task body".into(),
-            ));
-        }
         let resolve_operand = |argument: &'call CanonicalExpression| {
             let operand = resolve::list_replace_operand(argument).ok_or_else(|| {
                 unsupported("list_replace requires direct `change` bindings".into())
@@ -5410,6 +5432,30 @@ mod tests {
         check_item, ownership_check_has_errors, ownership_check_json, ownership_check_summary,
         ownership_check_text, runtime_use_after_move_blockers,
     };
+
+    #[test]
+    fn list_replace_admission_preserves_non_task_arity_and_context_refusals() {
+        let program = parse_program(
+            "list-replace-context.hum",
+            r#"module list_replace_context
+
+type Example {
+  does:
+    let short = list_replace(change rows, 0)
+    let wrong = list_replace(change rows, 0, change incoming)
+}
+"#,
+        );
+        let admission = super::list_replace_admission(&program);
+        assert!(!admission.has_sites());
+        let [arity, context] = admission.diagnostics.as_slice() else {
+            panic!("expected one arity and one context refusal");
+        };
+        assert_eq!(arity.code, DiagnosticCode::INVALID_CALL_ARITY);
+        assert_eq!(arity.span.as_ref().unwrap().line, 5);
+        assert_eq!(context.code, DiagnosticCode::UNSUPPORTED_WRITABLE_ALIAS);
+        assert_eq!(context.span.as_ref().unwrap().line, 6);
+    }
 
     // These two fixtures differ only in the returned binding.
     const RENAMED_MOVE: &str = r#"module ownership_relabel
