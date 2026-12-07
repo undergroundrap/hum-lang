@@ -26,6 +26,770 @@ pub const OWNERSHIP_CHECK_SCHEMA: &str = "hum.ownership_check.v0";
 pub const OWNERSHIP_CHECK_MODE: &str = "recognized_core_ownership_gate_v0";
 pub const OWNERSHIP_CHECK_STATUS: &str = "recognized_core_ownership_gate_available_v0";
 
+#[derive(Default)]
+pub(crate) struct ListReplaceAdmission {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    sites: Vec<ListReplaceSite>,
+    borrow_sources: Vec<(Span, String)>,
+    iteration_sources: Vec<(Span, String)>,
+}
+
+impl ListReplaceAdmission {
+    pub(crate) fn borrow_source(&self, span: &Span) -> Option<&str> {
+        self.borrow_sources
+            .iter()
+            .find(|(origin, _)| portable_span(origin) == portable_span(span))
+            .map(|(_, root)| root.as_str())
+    }
+
+    pub(crate) fn iteration_source(&self, span: &Span) -> Option<&str> {
+        self.iteration_sources
+            .iter()
+            .find(|(origin, _)| portable_span(origin) == portable_span(span))
+            .map(|(_, root)| root.as_str())
+    }
+    pub(crate) fn has_sites(&self) -> bool {
+        !self.sites.is_empty()
+    }
+
+    pub(crate) fn untyped_site(
+        &self,
+        types: &[crate::full_type_check::ListReplaceType],
+    ) -> Option<&Span> {
+        self.sites.iter().find_map(|site| {
+            (!types.iter().any(|typed| {
+                portable_span(&site.span) == portable_span(&typed.span)
+                    && site.rows == typed.rows
+                    && site.incoming == typed.incoming
+            }))
+            .then_some(&site.span)
+        })
+    }
+
+    pub(crate) fn expired_borrows(
+        &self,
+        typed: &crate::full_type_check::ListReplaceType,
+    ) -> Option<&[Span]> {
+        self.sites
+            .iter()
+            .find(|site| {
+                portable_span(&site.span) == portable_span(&typed.span)
+                    && site.rows == typed.rows
+                    && site.incoming == typed.incoming
+            })
+            .map(|site| site.expired_borrows.as_slice())
+    }
+
+    pub(crate) fn binding_sites<'a>(
+        &'a self,
+        typed: &'a crate::full_type_check::ListReplaceType,
+    ) -> Option<[(&'a Span, &'a str); 2]> {
+        self.sites
+            .iter()
+            .find(|site| {
+                portable_span(&site.span) == portable_span(&typed.span)
+                    && site.rows == typed.rows
+                    && site.incoming == typed.incoming
+            })
+            .map(|site| {
+                [
+                    (&site.rows_definition, site.rows.as_str()),
+                    (&site.incoming_definition, site.incoming.as_str()),
+                ]
+            })
+    }
+
+    pub(crate) fn invalid_literal(
+        &self,
+        types: &[crate::full_type_check::ListReplaceType],
+    ) -> Option<Diagnostic> {
+        use crate::full_type_check::ListReplaceElement;
+        for typed in types {
+            let Some(site) = self.sites.iter().find(|site| {
+                portable_span(&site.span) == portable_span(&typed.span)
+                    && site.rows == typed.rows
+                    && site.incoming == typed.incoming
+            }) else {
+                continue;
+            };
+            let rows_type = ListReplaceElement::List(Box::new(typed.element.clone()));
+            for (name, sources, expected) in [
+                (&site.rows, &site.rows_sources, &rows_type),
+                (&site.incoming, &site.incoming_sources, &typed.element),
+            ] {
+                if let Some(span) = sources
+                    .iter()
+                    .find_map(|value| expected.invalid_literal(value))
+                {
+                    return Some(Diagnostic::error(
+                        DiagnosticCode::INVALID_CALL_ARGUMENT_TYPE,
+                        format!(
+                            "the literal for list_replace binding `{name}` does not match its checked type"
+                        ),
+                        Some(span.clone()),
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
+struct ListReplaceSite {
+    span: Span,
+    rows: String,
+    incoming: String,
+    rows_definition: Span,
+    incoming_definition: Span,
+    rows_sources: Vec<CanonicalExpression>,
+    incoming_sources: Vec<CanonicalExpression>,
+    expired_borrows: Vec<Span>,
+}
+
+pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission {
+    fn collect<'a>(items: &'a [Item], bodies: &mut Vec<(&'a Item, &'a Section)>) {
+        for item in items {
+            if let Item::App(app) = item {
+                collect(&app.items, bodies);
+            }
+            if let Some(body) = item_sections(item)
+                .iter()
+                .find(|section| section.name == "does")
+                && body
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("list_replace"))
+            {
+                bodies.push((item, body));
+            }
+        }
+    }
+    let mut bodies = Vec::new();
+    for file in &program.files {
+        collect(&file.items, &mut bodies);
+    }
+    let mut admission = ListReplaceAdmission::default();
+    if bodies.is_empty() {
+        return admission;
+    }
+    let resolver = resolve::resolve_callable_summaries(program);
+    let mut returned_views = BTreeMap::new();
+    fn collect_returned_views(
+        items: &[Item],
+        resolver: &CallableResolverSummaries<'_>,
+        views: &mut BTreeMap<String, Option<usize>>,
+    ) {
+        for item in items {
+            match item {
+                Item::App(app) => collect_returned_views(&app.items, resolver, views),
+                Item::Task(task) => {
+                    if let Some(dependency) = task
+                        .result
+                        .as_deref()
+                        .and_then(return_dependency::parse_return_dependency)
+                    {
+                        views.insert(
+                            resolver.task_definition_id(task),
+                            task.params
+                                .iter()
+                                .position(|param| param.name == dependency.source),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for file in &program.files {
+        collect_returned_views(&file.items, &resolver, &mut returned_views);
+    }
+    for (item, section) in bodies {
+        let parsed: Vec<_> = section.body_syntax.iter().flatten().cloned().collect();
+        let calls: Vec<_> = resolve::list_replace_calls(&parsed).collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let body = core_body::analyze_does_section(
+            program
+                .canonical_core_expectation(item, section)
+                .expect("live list replacement body must have parser authority"),
+        );
+        let facts =
+            ListReplaceBody::new(&parsed, &body.statements, &resolver, item, &returned_views);
+        admission.borrow_sources.extend(
+            facts
+                .views
+                .iter()
+                .filter_map(|view| view.root.map(|root| (view.span.clone(), root.name.clone()))),
+        );
+        admission
+            .iteration_sources
+            .extend(facts.derived_iterations.iter().filter_map(|&(open, root)| {
+                root.map(|root| (parsed[open].span.clone(), root.name.clone()))
+            }));
+        for (index, call, arguments) in calls {
+            match facts.check(index, call, arguments) {
+                Ok(site) => admission.sites.push(site),
+                Err(diagnostic) => admission.diagnostics.push(diagnostic),
+            }
+        }
+    }
+    admission
+}
+
+struct ListReplaceView<'a> {
+    root: Option<&'a ResolveDefinitionSummary>,
+    binding: &'a ResolveDefinitionSummary,
+    span: &'a Span,
+    writable_alias: bool,
+    aggregate: bool,
+}
+
+struct ListReplaceBody<'a> {
+    parsed: &'a [ParsedBodyStatement],
+    resolver: &'a CallableResolverSummaries<'a>,
+    item: &'a Item,
+    moves: Vec<(usize, &'a ResolveDefinitionSummary)>,
+    loops: Vec<(usize, usize)>,
+    flow: Vec<[Option<usize>; 2]>,
+    views: Vec<ListReplaceView<'a>>,
+    view_writes: Vec<(usize, &'a ResolveDefinitionSummary)>,
+    escaping_sources: Vec<(usize, Option<&'a ResolveDefinitionSummary>)>,
+    derived_iterations: Vec<(usize, Option<&'a ResolveDefinitionSummary>)>,
+}
+
+impl<'a> ListReplaceBody<'a> {
+    fn new(
+        parsed: &'a [ParsedBodyStatement],
+        statements: &[BodyStatement],
+        resolver: &'a CallableResolverSummaries<'a>,
+        item: &'a Item,
+        returned_views: &BTreeMap<String, Option<usize>>,
+    ) -> Self {
+        let loops: Vec<_> = statements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, statement)| {
+                if matches!(
+                    statement.kind,
+                    "for_each_header" | "for_index_header" | "while_header" | "loop_header"
+                ) {
+                    return matching_statement_close(statements, index).map(|close| (index, close));
+                }
+                None
+            })
+            .collect();
+        let mut flow: Vec<_> = statements
+            .iter()
+            .enumerate()
+            .map(|(index, statement)| {
+                if matches!(statement.kind, "return" | "fail") {
+                    [None, None]
+                } else {
+                    [Some(index + 1), None]
+                }
+            })
+            .collect();
+        for (index, statement) in statements.iter().enumerate() {
+            if statement.kind == "if_header"
+                && let Some(close) = matching_statement_close(statements, index)
+            {
+                flow[index] = match header_body(&statement.text, "if") {
+                    Some("false") => [Some(close + 1), None],
+                    Some("true") => [Some(index + 1), None],
+                    _ => [Some(index + 1), Some(close + 1)],
+                };
+            }
+        }
+        for &(open, close) in &loops {
+            if statements[open].kind != "loop_header" {
+                flow[open][1] = Some(close + 1);
+            }
+            flow[close] = [Some(open), None];
+        }
+        let views = parsed
+            .iter()
+            .filter_map(|statement| {
+                let ParsedBodyStatementKind::Binding {
+                    name: Some(name),
+                    value: Some(value),
+                    ..
+                } = &statement.kind
+                else {
+                    return None;
+                };
+                let (source, writable_alias) =
+                    list_replace_view_source(&value.canonical, resolver, returned_views)?;
+                let root = source
+                    .and_then(list_replace_place_root)
+                    .and_then(|root| resolve::list_replace_resolved_definition(resolver, root));
+                let binding = resolver
+                    .definitions
+                    .iter()
+                    .find(|definition| definition.source_span == portable_span(&name.span))?;
+                Some(ListReplaceView {
+                    root,
+                    binding,
+                    span: &statement.span,
+                    writable_alias,
+                    aggregate: list_replace_aggregate(&value.canonical),
+                })
+            })
+            .collect();
+        let view_writes = parsed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, statement)| {
+                let (target, value) = resolve::list_replace_assignment(statement)?;
+                list_replace_view_source(value, resolver, returned_views)?;
+                let target = list_replace_place_root(target)?;
+                Some((
+                    index,
+                    resolve::list_replace_resolved_definition(resolver, target)?,
+                ))
+            })
+            .collect();
+        let stores = parsed.iter().enumerate().filter_map(|(index, statement)| {
+            resolve::list_replace_assignment(statement).map(|(_, value)| (index, value))
+        });
+        let escaping_sources = stores
+            .chain(resolve::list_replace_append_items(parsed))
+            .filter_map(|(index, value)| {
+                let (source, _) = list_replace_view_source(value, resolver, returned_views)?;
+                let origin = source
+                    .and_then(list_replace_place_root)
+                    .and_then(|root| resolve::list_replace_resolved_definition(resolver, root));
+                Some((index, origin))
+            })
+            .collect();
+        let derived_iterations = loops
+            .iter()
+            .filter_map(|&(open, _)| {
+                let collection = resolve::list_replace_iteration_collection(&parsed[open])?;
+                let (source, _) = list_replace_view_source(collection, resolver, returned_views)?;
+                let origin = source
+                    .and_then(list_replace_place_root)
+                    .and_then(|root| resolve::list_replace_resolved_definition(resolver, root));
+                Some((open, origin))
+            })
+            .collect();
+        let moves = resolve::list_replace_consumed_places(parsed)
+            .filter_map(|(index, place)| {
+                let root = list_replace_place_root(place)?;
+                Some((
+                    index,
+                    resolve::list_replace_resolved_definition(resolver, root)?,
+                ))
+            })
+            .collect();
+        Self {
+            parsed,
+            resolver,
+            item,
+            moves,
+            loops,
+            flow,
+            views,
+            view_writes,
+            escaping_sources,
+            derived_iterations,
+        }
+    }
+
+    fn check<'call>(
+        &self,
+        index: usize,
+        call: &CanonicalExpression,
+        arguments: &'call [CanonicalExpression],
+    ) -> Result<ListReplaceSite, Diagnostic> {
+        let reason =
+            |code, message| Diagnostic::error(code, message, Some(call.range.start.clone()));
+        let unsupported = |message| reason(DiagnosticCode::UNSUPPORTED_WRITABLE_ALIAS, message);
+        let [rows, offset, incoming] = arguments else {
+            return Err(reason(
+                DiagnosticCode::INVALID_CALL_ARITY,
+                "list_replace requires exactly three arguments".into(),
+            ));
+        };
+        if !matches!(self.item, Item::Task(_)) {
+            return Err(unsupported(
+                "list_replace requires an owning task body".into(),
+            ));
+        }
+        let resolve_operand = |argument: &'call CanonicalExpression| {
+            let operand = resolve::list_replace_operand(argument).ok_or_else(|| {
+                unsupported("list_replace requires direct `change` bindings".into())
+            })?;
+            let CanonicalExpressionKind::Identifier(name) = &operand.kind else {
+                unreachable!()
+            };
+            let definition = resolve::list_replace_resolved_definition(self.resolver, operand)
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "cannot establish ownership of `{name}` for list_replace"
+                    ))
+                })?;
+            Ok::<_, Diagnostic>((name.as_str(), definition))
+        };
+        let (rows_name, rows) = resolve_operand(rows)?;
+        self.check_binding(rows, true, &unsupported, &reason)?;
+        let (incoming_name, incoming) = resolve_operand(incoming)?;
+        self.check_binding(incoming, false, &unsupported, &reason)?;
+        if rows.semantic_identity == incoming.semantic_identity {
+            return Err(unsupported(
+                "list_replace requires two distinct owned bindings".into(),
+            ));
+        }
+        let mut expired_borrows = Vec::new();
+        for binding in [rows, incoming] {
+            if self.view_writes.iter().any(|&(source, target)| {
+                target.semantic_identity == binding.semantic_identity
+                    && self.may_precede(source, index, binding)
+            }) {
+                return Err(unsupported(format!(
+                    "list_replace cannot establish owned value `{}` after a view assignment",
+                    binding.name
+                )));
+            }
+            if self.escaping_sources.iter().any(|&(site, source)| {
+                source.is_none_or(|root| {
+                    self.borrow_root(root).semantic_identity == binding.semantic_identity
+                }) && self.may_precede(site, index, binding)
+            }) {
+                return Err(unsupported(format!(
+                    "list_replace cannot establish exclusivity for `{}` after assigning a view of it",
+                    binding.name
+                )));
+            }
+            if let Some(move_span) = self.possible_move(binding, index) {
+                return Err(reason(
+                    DiagnosticCode::USE_AFTER_MOVE,
+                    format!("list_replace uses `{}` after a move", binding.name),
+                )
+                .with_related_span("move may occur here", move_span.clone()));
+            }
+            for &(open, close) in &self.loops {
+                if open < index
+                    && index < close
+                    && self.parsed[open].core_kind == "for_each_header"
+                    && self.iterates_binding(open, binding)
+                {
+                    return Err(reason(
+                        DiagnosticCode::ITERATION_MUTATION_CONFLICT,
+                        format!(
+                            "list_replace cannot change `{}` during its active iteration",
+                            binding.name
+                        ),
+                    )
+                    .with_related_span("iteration starts here", self.parsed[open].span.clone()));
+                }
+            }
+            for view in self.views.iter().filter(|view| {
+                view.root.is_none_or(|root| {
+                    self.borrow_root(root).semantic_identity == binding.semantic_identity
+                }) && view.span.line < self.parsed[index].span.line
+            }) {
+                if view.aggregate || self.view_remains_live(view, index) {
+                    let code = if view.aggregate {
+                        DiagnosticCode::UNSUPPORTED_WRITABLE_ALIAS
+                    } else if view.writable_alias {
+                        DiagnosticCode::WRITABLE_ALIAS_OVERLAP
+                    } else {
+                        DiagnosticCode::STALE_FIELD_VIEW
+                    };
+                    return Err(reason(
+                        code,
+                        format!(
+                            "list_replace would invalidate live view or alias `{}` of `{}`",
+                            view.binding.name, binding.name
+                        ),
+                    )
+                    .with_related_span("view or alias acquired here", view.span.clone()));
+                }
+                expired_borrows.push(view.span.clone());
+            }
+        }
+        if matches!(offset.kind, CanonicalExpressionKind::Identifier(_)) {
+            let definition = resolve::list_replace_resolved_definition(self.resolver, offset)
+                .ok_or_else(|| {
+                    unsupported(
+                        "cannot establish the resolved UInt index binding for list_replace".into(),
+                    )
+                })?;
+            if definition.state_kind == "writable_field_alias" {
+                return Err(unsupported(
+                    "list_replace requires a checked UInt value binding as its index".into(),
+                ));
+            }
+            if let Some(move_span) = self.possible_move(definition, index) {
+                return Err(reason(
+                    DiagnosticCode::USE_AFTER_MOVE,
+                    format!(
+                        "list_replace reads index `{}` after a move",
+                        definition.name
+                    ),
+                )
+                .with_related_span("move may occur here", move_span.clone()));
+            }
+        }
+        Ok(ListReplaceSite {
+            span: call.range.start.clone(),
+            rows: rows_name.to_string(),
+            incoming: incoming_name.to_string(),
+            rows_definition: rows.source_span.clone(),
+            incoming_definition: incoming.source_span.clone(),
+            rows_sources: self.binding_sources(rows),
+            incoming_sources: self.binding_sources(incoming),
+            expired_borrows,
+        })
+    }
+
+    fn check_binding(
+        &self,
+        binding: &ResolveDefinitionSummary,
+        is_rows: bool,
+        unsupported: &impl Fn(String) -> Diagnostic,
+        reason: &impl Fn(DiagnosticCode, String) -> Diagnostic,
+    ) -> Result<(), Diagnostic> {
+        if binding.state_kind == "borrow_parameter" {
+            return Err(reason(
+                DiagnosticCode::BORROW_PARAMETER_MUTATION,
+                format!(
+                    "list_replace cannot change borrowed parameter `{}`",
+                    binding.name
+                ),
+            ));
+        }
+        if !binding.mutable {
+            return Err(reason(
+                DiagnosticCode::SET_TARGET_IMMUTABLE,
+                format!(
+                    "list_replace cannot change immutable binding `{}`",
+                    binding.name
+                ),
+            ));
+        }
+        if is_rows && binding.state_kind == "consume_parameter" {
+            return Ok(());
+        }
+        if binding.state_kind == "mutable_local"
+            && binding.status == "defined_v0"
+            && self.binding_initializer(binding).is_some()
+            && !self
+                .views
+                .iter()
+                .any(|view| view.binding.semantic_identity == binding.semantic_identity)
+        {
+            return Ok(());
+        }
+        Err(unsupported(format!(
+            "list_replace requires `{}` to be an initialized, owned `change` local",
+            binding.name
+        )))
+    }
+
+    fn binding_initializer(
+        &self,
+        definition: &ResolveDefinitionSummary,
+    ) -> Option<&CanonicalExpression> {
+        self.parsed
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                ParsedBodyStatementKind::Binding {
+                    name: Some(name),
+                    value: Some(value),
+                    ..
+                } if portable_span(&name.span) == definition.source_span => Some(&value.canonical),
+                _ => None,
+            })
+    }
+
+    fn binding_sources(&self, definition: &ResolveDefinitionSummary) -> Vec<CanonicalExpression> {
+        self.binding_initializer(definition)
+            .into_iter()
+            .chain(self.parsed.iter().filter_map(|statement| {
+                let (target, value) = resolve::list_replace_assignment(statement)?;
+                if !matches!(target.kind, CanonicalExpressionKind::Identifier(_)) {
+                    return None;
+                }
+                let target = resolve::list_replace_resolved_definition(self.resolver, target)?;
+                (target.semantic_identity == definition.semantic_identity).then_some(value)
+            }))
+            .cloned()
+            .collect()
+    }
+
+    fn iterates_binding(&self, open: usize, binding: &ResolveDefinitionSummary) -> bool {
+        if let Some((_, derived)) = self
+            .derived_iterations
+            .iter()
+            .find(|(index, _)| *index == open)
+        {
+            return derived.is_none_or(|root| {
+                self.borrow_root(root).semantic_identity == binding.semantic_identity
+            });
+        }
+        resolve::list_replace_iteration_collection(&self.parsed[open])
+            .and_then(list_replace_place_root)
+            .and_then(|root| resolve::list_replace_resolved_definition(self.resolver, root))
+            .is_some_and(|root| {
+                self.borrow_root(root).semantic_identity == binding.semantic_identity
+            })
+    }
+
+    fn possible_move(&self, binding: &ResolveDefinitionSummary, index: usize) -> Option<&Span> {
+        self.moves.iter().find_map(|&(moved, source)| {
+            if self.may_precede(moved, index, binding)
+                && source.semantic_identity == binding.semantic_identity
+            {
+                return self.parsed.get(moved).map(|statement| &statement.span);
+            }
+            None
+        })
+    }
+
+    fn may_precede(
+        &self,
+        earlier: usize,
+        index: usize,
+        binding: &ResolveDefinitionSummary,
+    ) -> bool {
+        let redeclaration = self.parsed.iter().position(|statement| {
+            matches!(&statement.kind, ParsedBodyStatementKind::Binding { name: Some(name), .. }
+                if portable_span(&name.span) == binding.source_span)
+        });
+        self.reaches(0, earlier, None) && self.reaches(earlier, index, redeclaration)
+    }
+
+    fn reaches(&self, start: usize, target: usize, reset: Option<usize>) -> bool {
+        let mut pending = vec![start];
+        let mut seen = vec![false; self.flow.len()];
+        while let Some(index) = pending.pop() {
+            if index >= seen.len() || Some(index) == reset || seen[index] {
+                continue;
+            }
+            if index == target {
+                return true;
+            }
+            seen[index] = true;
+            pending.extend(self.flow[index].into_iter().flatten());
+        }
+        false
+    }
+
+    fn borrow_root(
+        &self,
+        mut definition: &'a ResolveDefinitionSummary,
+    ) -> &'a ResolveDefinitionSummary {
+        while let Some(root) = self.views.iter().find_map(|view| {
+            let root = view.root?;
+            (view.binding.semantic_identity == definition.semantic_identity
+                && root.source_span.line < definition.source_span.line)
+                .then_some(root)
+        }) {
+            definition = root;
+        }
+        definition
+    }
+
+    fn view_remains_live(&self, view: &ListReplaceView<'_>, index: usize) -> bool {
+        let acquired = self
+            .parsed
+            .iter()
+            .position(|statement| statement.span == *view.span);
+        self.resolver.references.iter().any(|reference| {
+            if reference.resolved_definition_semantic_identity.as_deref()
+                != Some(&view.binding.semantic_identity)
+            {
+                return false;
+            }
+            self.parsed
+                .iter()
+                .position(|statement| statement.span.line == reference.source_span.line)
+                .is_some_and(|used| self.reaches(index, used, acquired))
+        })
+    }
+}
+
+fn list_replace_aggregate(expression: &CanonicalExpression) -> bool {
+    match &expression.kind {
+        CanonicalExpressionKind::Group(inner)
+        | CanonicalExpressionKind::Try { value: inner, .. } => list_replace_aggregate(inner),
+        CanonicalExpressionKind::ListLiteral(_) | CanonicalExpressionKind::RecordLiteral { .. } => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn list_replace_view_source<'a>(
+    expression: &'a CanonicalExpression,
+    resolver: &CallableResolverSummaries<'_>,
+    returned_views: &BTreeMap<String, Option<usize>>,
+) -> Option<(Option<&'a CanonicalExpression>, bool)> {
+    match &expression.kind {
+        CanonicalExpressionKind::Permission { permission, value } => {
+            let derived = list_replace_view_source(value, resolver, returned_views)
+                .map_or(Some(value.as_ref()), |(source, _)| source);
+            Some((derived, *permission == ParamPermission::Change))
+        }
+        CanonicalExpressionKind::Group(value) | CanonicalExpressionKind::Try { value, .. } => {
+            list_replace_view_source(value, resolver, returned_views)
+        }
+        CanonicalExpressionKind::Call { callee, arguments } => {
+            let index = if matches!(&callee.kind, CanonicalExpressionKind::Identifier(name) if return_dependency::is_closed_view_deriving_operation(name))
+            {
+                Some(0)
+            } else {
+                let target = resolve::list_replace_resolved_callee(resolver, callee)?;
+                *returned_views.get(&target.id)?
+            };
+            let origin = index
+                .and_then(|index| arguments.get(index))
+                .and_then(|argument| {
+                    list_replace_view_source(argument, resolver, returned_views)
+                        .map_or(Some(argument), |(source, _)| source)
+                });
+            Some((origin, false))
+        }
+        CanonicalExpressionKind::ListLiteral(values) => {
+            list_replace_aggregate_view(values.iter(), resolver, returned_views)
+        }
+        CanonicalExpressionKind::RecordLiteral { fields, .. } => list_replace_aggregate_view(
+            fields.iter().map(|(_, value)| value),
+            resolver,
+            returned_views,
+        ),
+        _ => None,
+    }
+}
+
+fn list_replace_aggregate_view<'a>(
+    values: impl Iterator<Item = &'a CanonicalExpression>,
+    resolver: &CallableResolverSummaries<'_>,
+    returned_views: &BTreeMap<String, Option<usize>>,
+) -> Option<(Option<&'a CanonicalExpression>, bool)> {
+    let mut sources =
+        values.filter_map(|value| list_replace_view_source(value, resolver, returned_views));
+    let first = sources.next()?;
+    Some(if sources.next().is_none() {
+        first
+    } else {
+        (None, false)
+    })
+}
+
+fn list_replace_place_root(expression: &CanonicalExpression) -> Option<&CanonicalExpression> {
+    match &expression.kind {
+        CanonicalExpressionKind::Identifier(_) => Some(expression),
+        CanonicalExpressionKind::Field { base, .. }
+        | CanonicalExpressionKind::ElementPlace { base, .. }
+        | CanonicalExpressionKind::Group(base)
+        | CanonicalExpressionKind::Permission { value: base, .. } => list_replace_place_root(base),
+        _ => None,
+    }
+}
+
 const NON_CLAIMS: &[&str] = &[
     "no executable semantics",
     "no Hum IR emission",

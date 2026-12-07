@@ -988,6 +988,483 @@ fn cli_h0013_default_app_refuses_before_stdout_effect() {
     }
 }
 
+const WO37_OBSERVATION: &str = r#"type SwapObservation {
+  ok: Bool
+  rows: List UInt
+  incoming: UInt
+}
+
+task observe(index: UInt) -> SwapObservation {
+  does:
+    change rows: List UInt = [10, 20, 30]
+    change incoming: UInt = 42
+    let replaced = list_replace(change rows, index, change incoming)
+    return {ok: replaced, rows: rows, incoming: incoming}
+}
+"#;
+
+fn run_wo37_entry(path: &Path, entry: &str, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(hum_binary());
+    command.arg("run").arg(path).args(["--entry", entry]);
+    if !args.is_empty() {
+        command.arg("--args").args(args);
+    }
+    command.output().expect("run real list replacement fixture")
+}
+
+#[test]
+fn cli_list_replace_observes_bounds_and_both_bindings() {
+    for (name, list, index, expected) in [
+        ("empty", "[]", "0", "{incoming: 42, ok: false, rows: []}"),
+        (
+            "single",
+            "[10]",
+            "0",
+            "{incoming: 10, ok: true, rows: [42]}",
+        ),
+        (
+            "first",
+            "[10, 20, 30]",
+            "0",
+            "{incoming: 10, ok: true, rows: [42, 20, 30]}",
+        ),
+        (
+            "middle",
+            "[10, 20, 30, 40]",
+            "2",
+            "{incoming: 30, ok: true, rows: [10, 20, 42, 40]}",
+        ),
+        (
+            "last",
+            "[10, 20, 30]",
+            "2",
+            "{incoming: 30, ok: true, rows: [10, 20, 42]}",
+        ),
+        (
+            "at_length",
+            "[10, 20, 30]",
+            "3",
+            "{incoming: 42, ok: false, rows: [10, 20, 30]}",
+        ),
+        (
+            "over_length",
+            "[10, 20, 30]",
+            "9",
+            "{incoming: 42, ok: false, rows: [10, 20, 30]}",
+        ),
+        (
+            "maximum",
+            "[10, 20, 30]",
+            "9223372036854775807",
+            "{incoming: 42, ok: false, rows: [10, 20, 30]}",
+        ),
+        (
+            "equal_value",
+            "[42]",
+            "0",
+            "{incoming: 42, ok: true, rows: [42]}",
+        ),
+    ] {
+        let source = WO37_OBSERVATION.replace("[10, 20, 30]", list);
+        let path = write_cli_fixture(&format!("wo37_{name}"), &source);
+        assert!(run_hum_check(&path, false).status.success(), "{name}");
+        let result = run_wo37_entry(&path, "observe", &[index]);
+        assert!(result.status.success(), "{name}: {:?}", result.stderr);
+        assert!(result.stderr.is_empty(), "{name}: {:?}", result.stderr);
+        assert_eq!(result.stdout, format!("{expected}\n").as_bytes(), "{name}");
+    }
+}
+
+#[test]
+fn cli_list_replace_rejects_invalid_arguments_and_moved_bindings() {
+    let call = "let replaced = list_replace(change rows, index, change incoming)";
+    for (name, source, code) in [
+        (
+            "signed",
+            WO37_OBSERVATION.replace("index: UInt", "index: Int"),
+            "H0641",
+        ),
+        (
+            "negative",
+            WO37_OBSERVATION.replace(
+                call,
+                "let replaced = list_replace(change rows, -5, change incoming)",
+            ),
+            "H0642",
+        ),
+        (
+            "index_expression",
+            WO37_OBSERVATION.replace(
+                call,
+                "let replaced = list_replace(change rows, index + 1, change incoming)",
+            ),
+            "H0641",
+        ),
+        (
+            "wrong_element",
+            WO37_OBSERVATION.replace("change incoming: UInt = 42", "change incoming: Bool = true"),
+            "H0641",
+        ),
+        (
+            "immutable",
+            WO37_OBSERVATION.replace("change rows: List UInt", "let rows: List UInt"),
+            "H0603",
+        ),
+        (
+            "nested",
+            WO37_OBSERVATION.replace(
+                call,
+                "let replaced = list_replace(change rows[0], index, change incoming)",
+            ),
+            "H0641",
+        ),
+        (
+            "same_binding",
+            WO37_OBSERVATION.replace("index, change incoming)", "index, change rows)"),
+            "H0641",
+        ),
+        (
+            "borrowed",
+            WO37_OBSERVATION
+                .replace(
+                    "observe(index: UInt)",
+                    "observe(rows: List UInt, index: UInt)",
+                )
+                .replace("    change rows: List UInt = [10, 20, 30]\n", ""),
+            "H0802",
+        ),
+        (
+            "moved",
+            format!(
+                "task pass(consume value: UInt) -> UInt {{\n  does:\n    return value\n}}\n{}",
+                WO37_OBSERVATION.replace(
+                    call,
+                    &format!("let moved = pass(consume incoming)\n    {call}")
+                )
+            ),
+            "H0801",
+        ),
+    ] {
+        let path = write_cli_fixture(&format!("wo37_reject_{name}"), &source);
+        let (plain, json) = assert_check_pair(&path, &[code], H0907_FULL_STAGES);
+        assert!(
+            plain.contains(".hum:") && json.contains("\"line\":"),
+            "{name}: {plain}\n{json}"
+        );
+        let result = run_wo37_entry(&path, "observe", &["0"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{name}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("error[{code}]")),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_list_replace_refuses_actual_iteration_and_allows_separate_helper() {
+    let source = WO37_OBSERVATION.replace(
+        "    let replaced = list_replace(change rows, index, change incoming)",
+        "    change replaced: Bool = false\n    for each row in rows {\n      set replaced = list_replace(change rows, index, change incoming)\n    }",
+    );
+    let path = write_cli_fixture("wo37_iterated_list", &source);
+    assert_check_pair(&path, &["H0806"], H0907_FULL_STAGES);
+    let out = run_wo37_entry(&path, "observe", &["999"]);
+    assert!(out.stdout.is_empty() && !out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("error[H0806]"),
+        "{out:?}"
+    );
+
+    for helper_list in ["rows", "helper_rows"] {
+        let helper = WO37_OBSERVATION
+            .replace("observe(index: UInt)", "helper(index: UInt)")
+            .replace(
+                "change rows: List UInt",
+                &format!("change {helper_list}: List UInt"),
+            )
+            .replace(
+                "change rows, index",
+                &format!("change {helper_list}, index"),
+            )
+            .replace(
+                "rows: rows, incoming",
+                &format!("rows: {helper_list}, incoming"),
+            );
+        let source = format!(
+            "{helper}{}",
+            r#"
+type ResultPair {
+  outer: List UInt
+  helper: SwapObservation
+}
+
+task observe() -> ResultPair {
+  does:
+    change rows: List UInt = [1]
+    change result: SwapObservation = {ok: false, rows: [], incoming: 0}
+    for each row in rows {
+      set result = helper(1)
+    }
+    return {outer: rows, helper: result}
+}
+"#
+        );
+        let path = write_cli_fixture(&format!("wo37_iteration_helper_{helper_list}"), &source);
+        assert!(run_hum_check(&path, false).status.success());
+        let out = run_wo37_entry(&path, "observe", &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"{helper: {incoming: 20, ok: true, rows: [10, 42, 30]}, outer: [1]}\n"
+        );
+    }
+}
+
+#[test]
+fn cli_list_replace_default_app_refuses_before_stdout() {
+    for (name, target, diagnostic) in [
+        ("valid", "change rows", ""),
+        ("borrowed_shape", "borrow rows", "H0641"),
+    ] {
+        let source = WO36_APP.replace("set rows[index] = 2", &format!(
+            "change incoming: UInt = 42\n      let replaced = list_replace({target}, index, change incoming)"
+        ));
+        let path = write_cli_fixture(&format!("wo37_app_{name}"), &source);
+        let result = run_hum(&["run", "--allow", "stdout.write"], &path);
+        if diagnostic.is_empty() {
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(result.stdout, b"INDEXED_SET_SENTINEL");
+        } else {
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{result:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_list_replace_tracks_view_lifetime_through_loop_back_edges() {
+    let call = "let replaced = list_replace(change rows, index, change incoming)";
+    let live = WO37_OBSERVATION.replace(
+        call,
+        &format!("let view: UInt = borrow rows[2]\n    {call}\n    let saved: UInt = view"),
+    );
+    let live_next_pass = WO37_OBSERVATION.replace(call,
+        "let view: UInt = borrow rows[2]\n    let other: List UInt = [99, 98]\n    change replaced: Bool = false\n    for each unrelated in other {\n      let saved: UInt = view\n      set replaced = list_replace(change rows, index, change incoming)\n    }");
+    for (name, source) in [
+        ("live_other_slot", live),
+        ("view_live_next_pass", live_next_pass),
+    ] {
+        let path = write_cli_fixture(&format!("wo37_{name}"), &source);
+        assert_check_pair(&path, &["H0807"], H0907_FULL_STAGES);
+        let out = run_wo37_entry(&path, "observe", &["999"]);
+        assert!(out.stdout.is_empty() && !out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("error[H0807]"),
+            "{out:?}"
+        );
+    }
+
+    let after_last_use = WO37_OBSERVATION.replace(
+        call,
+        &format!("let view: UInt = borrow rows[2]\n    let saved: UInt = view\n    {call}"),
+    );
+    let after_iteration = WO37_OBSERVATION.replace(
+        call,
+        &format!("for each row in rows {{\n      let saved: UInt = row\n    }}\n    {call}"),
+    );
+    for (name, source) in [
+        ("after_last_use", after_last_use),
+        ("after_iteration", after_iteration),
+    ] {
+        let path = write_cli_fixture(&format!("wo37_{name}"), &source);
+        assert!(run_hum_check(&path, false).status.success());
+        let out = run_wo37_entry(&path, "observe", &["1"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"{incoming: 20, ok: true, rows: [10, 42, 30]}\n"
+        );
+    }
+}
+
+#[test]
+fn cli_list_replace_rejects_unowned_views_and_invalid_list_contents() {
+    let view = "task view_of(borrow source: List UInt) -> List UInt from source {\n  does:\n    return source\n}\n";
+    for (name, prefix, setup, call, result, code) in [
+        (
+            "nested_invalid",
+            "",
+            "change rows: List List UInt = [[1]]\n    change incoming: List UInt = [false]",
+            "0",
+            "Bool",
+            "H0641",
+        ),
+        (
+            "absent_invalid",
+            "",
+            "change rows: List UInt = [false]\n    change incoming: UInt = 7",
+            "1",
+            "Bool",
+            "H0641",
+        ),
+        (
+            "borrowed_result",
+            view,
+            "change rows: List List UInt = [[1]]\n    let origin: List UInt = [7]\n    change incoming: List UInt = view_of(borrow origin)",
+            "0",
+            "Bool",
+            "H0809",
+        ),
+        (
+            "live_returned_view",
+            view,
+            "change rows: List UInt = [1]\n    change incoming: UInt = 7\n    let earlier: List UInt = view_of(borrow rows)",
+            "0",
+            "List UInt",
+            "H0807",
+        ),
+        (
+            "live_slice",
+            "",
+            "change rows: List Text = [\"first:last\"]\n    change incoming: Text = \"now\"\n    let earlier: Text = slice_until(rows[0], \":\")",
+            "0",
+            "Text",
+            "H0807",
+        ),
+    ] {
+        let returned = if code == "H0807" {
+            "earlier"
+        } else {
+            "swapped"
+        };
+        let source = format!(
+            "{prefix}task probe() -> {result} {{\n  does:\n    {setup}\n    let swapped: Bool = list_replace(change rows, {call}, change incoming)\n    return {returned}\n}}\n"
+        );
+        let path = write_cli_fixture(&format!("wo37_{name}"), &source);
+        assert_check_pair(&path, &[code], H0907_FULL_STAGES);
+        let out = run_wo37_entry(&path, "probe", &[]);
+        let report = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.stdout.is_empty() && !out.status.success() && report.contains(code),
+            "{name}: {out:?}"
+        );
+    }
+
+    let source = r#"task invalid_rows() -> List UInt {
+  does:
+    return [false]
+}
+task probe() -> Bool {
+  does:
+    change rows: List UInt = invalid_rows()
+    change incoming: UInt = 7
+    return list_replace(change rows, 999, change incoming)
+}
+"#;
+    let path = write_cli_fixture("wo37_computed_invalid_rows", source);
+    let out = run_wo37_entry(&path, "probe", &[]);
+    assert!(out.stdout.is_empty() && !out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checked list_replace representation"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn cli_list_replace_allows_terminated_move_path_and_last_use_of_returned_view() {
+    let source = r#"task consume_one(consume item: UInt) -> UInt {
+  does:
+    return item
+}
+task view_of(borrow source: List UInt) -> List UInt from source {
+  does:
+    return source
+}
+task probe(early: Bool) -> Bool {
+  does:
+    change rows: List UInt = [1]
+    change incoming: UInt = 7
+    let earlier: List UInt = view_of(borrow rows)
+    let length: UInt = list_len(earlier)
+    if early {
+      let consumed = consume_one(consume incoming)
+      return false
+    }
+    return list_replace(change rows, 0, change incoming)
+}
+"#;
+    let path = write_cli_fixture("wo37_dead_move_and_view", source);
+    assert!(run_hum_check(&path, false).status.success());
+    let out = run_wo37_entry(&path, "probe", &["false"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"true\n");
+}
+
+#[test]
+fn cli_list_replace_refuses_iteration_and_escapes_through_returned_views() {
+    let prefix = r#"type Holder {
+  captured: List UInt
+}
+task view_of(borrow source: List UInt) -> List UInt from source {
+  does:
+    return source
+}
+"#;
+    let swap = "let replaced = list_replace(change rows, 0, change incoming)";
+    for (name, body, code) in [
+        (
+            "derived_iteration",
+            format!(
+                "for each row in view_of(borrow rows) {{\n      {swap}\n    }}\n    return rows"
+            ),
+            "H0806",
+        ),
+        (
+            "view_assignment",
+            format!(
+                "change holder: List UInt = []\n    set holder = view_of(borrow rows)\n    {swap}\n    return holder"
+            ),
+            "H0809",
+        ),
+        (
+            "view_in_record",
+            format!(
+                "let holder: Holder = {{captured: view_of(borrow rows)}}\n    {swap}\n    return holder.captured"
+            ),
+            "H0809",
+        ),
+        (
+            "view_in_append",
+            format!(
+                "change holder: List List UInt = []\n    let pushed: Unit = list_append(change holder, view_of(borrow rows))\n    {swap}\n    return rows"
+            ),
+            "H0809",
+        ),
+    ] {
+        let source = format!(
+            "{prefix}task probe() -> List UInt {{\n  does:\n    change rows: List UInt = [1]\n    change incoming: UInt = 7\n    {body}\n}}\n"
+        );
+        let path = write_cli_fixture(&format!("wo37_{name}"), &source);
+        assert_check_pair(&path, &[code], H0907_FULL_STAGES);
+        let out = run_wo37_entry(&path, "probe", &[]);
+        assert!(out.stdout.is_empty() && !out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(code),
+            "{out:?}"
+        );
+    }
+}
+
 #[test]
 fn cli_h0907_reports_each_reachable_failure_in_plain_and_json() {
     // The two-site case reaches relay from a distinct default entry.

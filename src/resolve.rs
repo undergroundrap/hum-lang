@@ -2446,6 +2446,7 @@ impl<'program> ResolverContext<'program> {
                     | "uint_to_text"
                     | "int_to_text"
                     | "list_append"
+                    | "list_replace"
                     | "list_len"
                     | "list_count"
             );
@@ -2474,6 +2475,7 @@ impl<'program> ResolverContext<'program> {
                     "uint_to_text" => "session_z_uint_to_text_builtin_v0",
                     "int_to_text" => "session_z_int_to_text_builtin_v0",
                     "list_append" => "session_z_list_builtin_v0",
+                    "list_replace" => "owned_list_replace_builtin_v0",
                     "list_len" => "session_z_list_builtin_v0",
                     "list_count" => "session_z_list_builtin_v0",
                     _ => unreachable!("pinned builtin"),
@@ -2839,6 +2841,125 @@ fn canonical_call_nodes(statements: &[ParsedBodyStatement]) -> Vec<CanonicalCall
         }
     }
     calls
+}
+
+pub(crate) fn list_replace_calls(
+    statements: &[ParsedBodyStatement],
+) -> impl Iterator<Item = (usize, &CanonicalExpression, &[CanonicalExpression])> {
+    canonical_call_nodes(statements).into_iter().filter_map(|call| {
+        matches!(&call.callee.kind, CanonicalExpressionKind::Identifier(name) if name == "list_replace")
+            .then_some((call.position.statement_index, call.expression, call.arguments))
+    })
+}
+
+pub(crate) fn list_replace_consumed_places(
+    statements: &[ParsedBodyStatement],
+) -> impl Iterator<Item = (usize, &CanonicalExpression)> {
+    canonical_call_nodes(statements)
+        .into_iter()
+        .flat_map(|call| {
+            let index = call.position.statement_index;
+            call.arguments
+                .iter()
+                .filter_map(move |argument| match &argument.kind {
+                    CanonicalExpressionKind::Permission {
+                        permission: ParamPermission::Consume,
+                        value,
+                    } => Some((index, value.as_ref())),
+                    _ => None,
+                })
+        })
+}
+
+pub(crate) fn list_replace_append_items(
+    statements: &[ParsedBodyStatement],
+) -> impl Iterator<Item = (usize, &CanonicalExpression)> {
+    canonical_call_nodes(statements)
+        .into_iter()
+        .filter_map(|call| {
+            let CanonicalExpressionKind::Identifier(name) = &call.callee.kind else {
+                return None;
+            };
+            if name != "list_append" {
+                return None;
+            }
+            call.arguments
+                .get(1)
+                .map(|item| (call.position.statement_index, item))
+        })
+}
+
+pub(crate) fn list_replace_operand(argument: &CanonicalExpression) -> Option<&CanonicalExpression> {
+    match &argument.kind {
+        CanonicalExpressionKind::Permission {
+            permission: ParamPermission::Change,
+            value,
+        } if matches!(&value.kind, CanonicalExpressionKind::Identifier(name) if crate::element_place::is_value_ident(name)) => {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn list_replace_iteration_collection(
+    statement: &ParsedBodyStatement,
+) -> Option<&CanonicalExpression> {
+    canonical_statement_root(statement, CanonicalStatementEventField::ValueRoot)
+}
+
+pub(crate) fn list_replace_resolved_definition<'a>(
+    resolver: &'a CallableResolverSummaries<'_>,
+    expression: &CanonicalExpression,
+) -> Option<&'a ResolveDefinitionSummary> {
+    list_replace_definition_for(
+        resolver,
+        expression,
+        &["name_ref", "path_root_ref", "mutation_target"],
+    )
+}
+
+pub(crate) fn list_replace_resolved_callee<'a>(
+    resolver: &'a CallableResolverSummaries<'_>,
+    expression: &CanonicalExpression,
+) -> Option<&'a ResolveDefinitionSummary> {
+    list_replace_definition_for(resolver, expression, &["callee_ref"])
+}
+
+fn list_replace_definition_for<'a>(
+    resolver: &'a CallableResolverSummaries<'_>,
+    expression: &CanonicalExpression,
+    reference_kinds: &[&str],
+) -> Option<&'a ResolveDefinitionSummary> {
+    let span = portable_span(&expression.range.start);
+    let node = expression.node_id.as_str();
+    let mut references = resolver.references.iter().filter(|reference| {
+        reference.source_span == span
+            && reference.canonical_node_id.as_deref() == Some(node)
+            && reference_kinds.contains(&reference.reference_kind)
+    });
+    let first = references.next()?;
+    let identity = first.resolved_definition_semantic_identity.as_deref()?;
+    if !references.all(|reference| {
+        reference.resolved_definition_semantic_identity.as_deref() == Some(identity)
+    }) {
+        return None;
+    }
+    resolver
+        .definitions
+        .iter()
+        .find(|definition| definition.semantic_identity == identity)
+}
+
+pub(crate) fn list_replace_assignment(
+    statement: &ParsedBodyStatement,
+) -> Option<(&CanonicalExpression, &CanonicalExpression)> {
+    if canonical_statement_kind(statement) != Some(CanonicalStatementKindEvent::Set) {
+        return None;
+    }
+    Some((
+        canonical_statement_root(statement, CanonicalStatementEventField::TargetRoot)?,
+        canonical_statement_root(statement, CanonicalStatementEventField::ValueRoot)?,
+    ))
 }
 
 fn collect_canonical_calls<'a>(
