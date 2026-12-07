@@ -2,7 +2,7 @@
 
 Date: 2026-12-07
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate implementation approval.
+Status: ACTIVE — Item A completed in PR #115.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
 Revised scratch draft SHA-256: 6900b3b16386b2a902e002b1bbee696a4bcd65da8c8b2060fa2fb4abbe66ff04.
@@ -217,8 +217,20 @@ this record-only rotation.
 
 ## Current authorization gate
 
-Ocean approved preparation and independent review of this record-only
-rotation in scratch. The rotation awaits separate commit and publication
-approval. Item A remains pending separate implementation approval.
-This record authorizes no compiler or application changes.
+Item A shipped in PR #115 at head
+`00245c312e21860191d4d85fbd78b1d3d164d5d9`.
+Merge commit `07e0d504c16b67f9a8fdbd6ed99bb899be700c8d` matches reviewed tree
+`d82b5269f4d02ae068e5d6ca8cddb4e89cfe797c`.
+
+PR Full `47877361218/1` passed on Windows (main job `146832697285`)
+and Ubuntu (main job `146832697193`) for integration
+`56d9181994eb5168f2bea666400eaae9d0a6f29b`. Both compiler corpus jobs and the
+Windows mutation job passed. GitHub Actions App `15368` published the
+passing `Hum required validation` check `146856060167`.
+
+Post-merge CI `47894354734/1` passed Full on the merge commit on Windows
+(job `146892793105`) and Ubuntu (job `146892793748`). Ubuntu's exhaustive
+canonical-seal evidence passed.
+
+Item A is complete. WO37 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
