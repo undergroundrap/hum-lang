@@ -2,7 +2,7 @@
 
 Date: 2026-12-07
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #118.
 Owner: BDFL (Ocean).
 
 ## Evidence and predecessor
@@ -108,8 +108,23 @@ standing local and hosted validation gates for the eventual implementation.
 
 ## Current authorization gate
 
-Ocean approved preparing and independently reviewing this record-only
-rotation in scratch. Commit and publication require separate approval.
-Item A remains pending separate approval. This record authorizes no
-compiler or application changes.
+Item A landed in PR #118 at head
+`c5ce48393e573b8f8c5f75a91be7bec8688a532d`. Merge commit
+`a3f92e38e4f021cdf1de3bbf901ad50653e02735` matches reviewed tree
+`8ff432090a448a5afa76e6de08e6d8201823bd01`.
+
+PR Compiler run `47957882816/1` passed on Windows (job `147112490827`)
+and Ubuntu (job `147112490904`) for integration
+`31d4608c94b99766b513df3791ac6702d1b25df4`. GitHub Actions App `15368`
+published the passing `Hum required validation` check `147127743523`.
+These results were verified before readiness and again before merge.
+
+Scheduled Main Full run `47832437052/1` passed on both platforms and
+met the separate freshness gate before readiness and again before merge.
+
+Automatic post-merge Compiler run `47969489098/1` passed on Windows
+(job `147151650369`) and Ubuntu (job `147151650650`) on the merge commit.
+Ubuntu's exhaustive canonical-seal evidence passed.
+
+Item A is complete. WO38 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
