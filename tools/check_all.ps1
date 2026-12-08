@@ -2491,6 +2491,7 @@ function Invoke-HumExampleCorpusChecks {
     'examples/reference_surface.hum',
     'examples/task_list.hum',
     'examples/task_list_tests.hum',
+    'examples/tools/config_update.hum',
     'examples/tools/wordfreq.hum'
   )
 

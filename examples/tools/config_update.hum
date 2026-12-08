@@ -1,0 +1,64 @@
+module examples.tools.config_update
+
+type ConfigError {
+  code: Text
+}
+
+app config_update {
+  why:
+    propose a logging level and preserve the caller's current retry limit
+    the caller owns the settings file and applies only a complete successful proposal
+
+  uses:
+    stdout.write
+
+  starts with:
+    propose_update
+
+  task propose_update(retry_limit: UInt, assignment: Text) -> Result Unit, ConfigError {
+    why:
+      validate the assignment before writing the level and decimal retry limit
+
+    uses:
+      stdout.write
+
+    fails when:
+      the assignment is malformed, the key is unknown, the level is invalid,
+      or the proposal cannot be written
+
+    cost:
+      time: O(assignment)
+      space: O(assignment)
+      check: warn
+
+    allocates:
+      owned split pieces, decimal retry text, and failure evidence on error
+
+    does:
+      let pieces = text_split(assignment, "=")
+      if list_len(pieces) != 2 {
+        fail ConfigError.malformed_assignment
+      }
+
+      let key: Text = pieces[0]
+      if key == "" {
+        fail ConfigError.malformed_assignment
+      }
+      if key != "log_level" {
+        fail ConfigError.unknown_key
+      }
+
+      let level: Text = pieces[1]
+      if level != "info" {
+        if level != "debug" {
+          fail ConfigError.invalid_log_level
+        }
+      }
+
+      let retry_text = uint_to_text(retry_limit)
+      let wrote_level = try stdout_write(level) or fail ConfigError.output
+      let wrote_separator = try stdout_write("\n") or fail ConfigError.output
+      let wrote_retry = try stdout_write(retry_text) or fail ConfigError.output
+      return wrote_retry
+  }
+}
