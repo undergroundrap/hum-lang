@@ -1,7 +1,6 @@
 # Hum Work Order 38 — One resolver report per capability task graph
 
 Date: 2026-12-07
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #118.
 Owner: BDFL (Ocean).
 
