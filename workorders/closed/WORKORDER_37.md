@@ -1,7 +1,6 @@
 # Hum Work Order 37 — Bounds-checked owned list replacement
 
 Date: 2026-12-07
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #115.
 Owner: BDFL (Ocean).
 Author: architect-reviewer drafting role.
