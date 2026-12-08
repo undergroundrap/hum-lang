@@ -1425,24 +1425,25 @@ fn build_task_graph<'a>(program: &Program, items: &'a [Item]) -> TaskGraph<'a> {
             );
         }
     }
+    let resolution = crate::resolve::CapabilityTaskGraphResolution::new(program);
     let target_tasks = tasks
         .values()
         .map(|node| {
             (
-                crate::resolve::semantic_task_definition_identity(program, node.task),
+                resolution.task_definition_identity(node.task),
                 node.task.name.clone(),
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let resolver_calls = crate::resolve::resolve_call_occurrence_summaries(program, &[]);
     for task_name in &order {
         let task = tasks[task_name].task;
-        let owner_definition_id = crate::resolve::semantic_task_definition_identity(program, task);
+        let owner_definition_id = resolution.task_definition_identity(task);
         let mut calls = Vec::new();
         let mut output_calls = Vec::new();
         let mut replay_calls = Vec::new();
         let mut file_calls = Vec::new();
-        for resolver_call in resolver_calls
+        for resolver_call in resolution
+            .call_occurrences
             .iter()
             .filter(|call| call.owner_definition_id == owner_definition_id)
         {

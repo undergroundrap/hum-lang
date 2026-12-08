@@ -828,7 +828,10 @@ fn definition_id_for_task_node(
 }
 
 fn semantic_definition_identities_by_item(program: &Program) -> BTreeMap<String, String> {
-    let report = build_report(program, &[]);
+    semantic_definition_identities_from_report(&build_report(program, &[]))
+}
+
+fn semantic_definition_identities_from_report(report: &ResolveReport) -> BTreeMap<String, String> {
     report
         .item_node_by_definition_id
         .iter()
@@ -845,6 +848,30 @@ fn semantic_definition_identities_by_item(program: &Program) -> BTreeMap<String,
                 })
         })
         .collect()
+}
+
+pub(crate) struct CapabilityTaskGraphResolution<'program> {
+    program: &'program Program,
+    task_definitions: BTreeMap<String, String>,
+    pub(crate) call_occurrences: Vec<ResolveCallOccurrenceSummary>,
+}
+
+impl<'program> CapabilityTaskGraphResolution<'program> {
+    pub(crate) fn new(program: &'program Program) -> Self {
+        let report = build_report(program, &[]);
+        Self {
+            program,
+            task_definitions: semantic_definition_identities_from_report(&report),
+            call_occurrences: report.call_occurrences,
+        }
+    }
+
+    pub(crate) fn task_definition_identity(&self, task: &Task) -> &str {
+        let task_node = semantic_task_identity(self.program, task);
+        self.task_definitions
+            .get(&task_node)
+            .expect("task semantic node lacks a resolver definition")
+    }
 }
 
 pub(crate) fn semantic_item_identity_for(program: &Program, target: &Item) -> String {
