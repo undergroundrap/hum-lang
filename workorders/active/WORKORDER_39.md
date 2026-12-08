@@ -42,6 +42,56 @@ The scope excludes the retry-limit extension, a second app, trial fixtures and r
 3. Run the real repository example corpus gate. The supported inventory includes the new example, each supported example checks in isolation, the two existing sketches retain their expected diagnostics, and the aggregate diagnostic set remains unchanged. Run the applicable local pre-push gates, including local Full for the validation-tool change under `AGENTS.md`.
 4. The accepted-base CI policy selects Full. Before integration, verify fresh eligible Main Full and the applicable hosted Windows and Ubuntu Full jobs and required check for the exact tested integration.
 
+## Item A draft publication and Full validation
+
+Laptop Full is **blocked** under the existing Windows PowerShell 5.1
+`Restricted` policy. The isolated Full run on reviewed Item A tree
+`9c26ec0c250d1f8917c04c4b844a3ce2fdccec88` exited 1 without its
+completion footer. The `cli::public_focused_evidence_resolves_authenticated_pwsh7`
+test reached the Windows PowerShell 5.1 child, whose execution of
+`tools/test_fast_evidence_capture.ps1` failed with `PSSecurityException`
+(`UnauthorizedAccess`). This is a blocked local Full result.
+
+| Original laptop evidence | SHA-256 |
+| --- | --- |
+| `local-full-isolated.json` | `ff22d0e8a0682adf7303f60207d848244da5297626b33ca7b485858ca8b0db78` |
+| `local-full-isolated.log` | `245095385d37c23284a65c4c26ef774738b150c3b197d937d91efce7c736e683` |
+
+1. After this amendment lands, verify its landed commit and tree. Replay
+   the independently reviewed two-file Item A patch on that commit in
+   scratch. Require the same paths and a byte-identical base-relative diff
+   with SHA-256 `70e51c4ec3e96aac9b0a336f841355d6452fc4dd98f618998e1485f360c7a298`.
+   Re-pin the base commit, candidate tree, and diff hash for independent
+   review before publication. Stop on drift.
+2. With separate owner publication approval, the re-pinned Item A may be
+   pushed and opened once as a draft PR before a local Full pass. This
+   exception to the local Full requirement in `AGENTS.md` covers only
+   this exact Item A and the documented laptop blocker. All other
+   standing pre-push checks and Item A acceptance gates apply. Record
+   laptop Full as blocked and keep execution policy and test selection intact.
+3. The accepted-base policy selects Full for this patch because it touches
+   `tools/check_all.ps1`. This route needs no label. Applying
+   `hum-full-validation` requires separate owner authorization under
+   `docs/TESTING_STRATEGY.md`. Before push, before readiness, and again
+   before merge, verify the newest eligible Main Full is successful on
+   both platforms and fresh under the standing health rule.
+4. Before readiness and again before merge, require passing hosted Full
+   on Windows and Ubuntu and successful `Hum required validation` from
+   GitHub App `15368` through the normal validation workflow. Bind the
+   results to the reviewed PR base and head, exact tested integration
+   SHA and tree, and workflow run and attempt.
+5. From that same Windows Full main job, retain these actual output lines
+   from the run, excluding text echoed from validator scripts:
+
+   - `phase_progress: wo25-unit-c-equivalence-powershell completed`
+   - `test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok`
+   - `Windows Full part completed: main`
+
+   The split main footer is the applicable completion marker. Keep the
+   PR draft while a gate is pending. Stop on drift, failed gates, or
+   missing or ambiguous evidence. Merge only with owner approval through
+   normal branch protection, guarded by the exact reviewed head.
+
 ## Current authorization gate
 
 Ocean approved preparing and independently reviewing this record-only
