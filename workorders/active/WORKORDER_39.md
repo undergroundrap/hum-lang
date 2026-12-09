@@ -2,7 +2,7 @@
 
 Date: 2026-12-08
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #122.
 Owner: BDFL (Ocean).
 
 ## Evidence and predecessor
@@ -94,8 +94,35 @@ test reached the Windows PowerShell 5.1 child, whose execution of
 
 ## Current authorization gate
 
-Ocean approved preparing and independently reviewing this record-only
-rotation in scratch. Commit and publication require separate approval.
-Item A remains pending separate approval. This record authorizes no
-compiler, application, or validation-tool changes.
+Item A shipped in PR #122 at head
+`f563e714e821545d6dc9582de687a2ea2423cdec`.
+Merge commit `bed132dd3cb1d0a2a702d35dc78beac2bf975c54` matches reviewed tree
+`5d647e9a18be53ce8f579f6489e850d7f5f6bc91`.
+
+PR Full `48137071671/1` passed on Windows (main job `147728648158`)
+and Ubuntu (main job `147728648108`) for the exact tested integration
+`9bfae7da3654946218f117cfed3705b7e1cd27af` on that tree. Both compiler
+corpus jobs and the Windows mutation job passed. GitHub App `15368`
+published the passing `Hum required validation` check `147748947888`.
+Main Full `48082568019/1` was green and fresh before push, readiness,
+and merge.
+
+These three lines came from the same Windows Full main job's
+`Run Hum preflight` step.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The saved timestamped log lines have SHA-256
+`c330f343adda8c3e8c191433753ef5fa55f1bc5df2cdf8a425020713349c39eb`.
+
+Post-merge CI `48146622990/1` passed Full on the merge commit on Windows
+(job `147762236333`) and Ubuntu (job `147762235925`). Laptop Full
+remained **blocked** by the existing Windows PowerShell 5.1 execution
+policy under the landed amendment.
+
+Item A is complete. WO39 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
