@@ -1,7 +1,6 @@
 # Hum Work Order 39 — Adopt the config-update proposal example
 
 Date: 2026-12-08
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #122.
 Owner: BDFL (Ocean).
 
