@@ -123,6 +123,62 @@ Truth Harness's Lean `Rollout.snapshot_frame`, `row_at_index`, and `untouched_at
 
 The indexed planner, extended replay, timing harness, and receipts belong in a new scratch directory. The frozen planner and replay, compiler audit, workflow policy, parser, Predicate v2, typed-failure machinery, manifests, and Work Order records stay outside Item A. Recheck the exact fourteen paths and allocations on the implementation base. If a required path, diagnostic, or unsupported syntax exceeds this scope, stop with the exact missing scope for review.
 
+## Item A draft publication and Full validation
+
+Laptop Full is **BLOCKED**. The isolated Full run on independently reviewed
+Item A tree `ad670069769fa01b20e7a27fd1803d2ac21152ec` at base
+`11a55b2ff624f4827be1bb0341d28e96fb83b1eb` exited 1 with no
+`All Hum preflight checks passed.` footer. The
+`cli::public_focused_evidence_resolves_authenticated_pwsh7` test reached the
+system Windows PowerShell 5.1 child. The existing `Restricted` policy blocked
+`tools/test_fast_evidence_capture.ps1` with `PSSecurityException`
+(`UnauthorizedAccess`). Keep this run recorded as blocked.
+
+| Original laptop evidence in `wo40-perf/` | SHA-256 |
+| --- | --- |
+| `local-full-repaired.json` | `7bd73092d985998c2106fa596197b62d5f1bacca98de882de2b1b17dc672c8d8` |
+| `local-full-repaired.log` | `302e9ffd85638e16ff687cda30a348066c9341f84f0a78e7b0c77ee8d831c8ab` |
+
+1. After this amendment lands and its post-merge validation passes, verify
+   the landed commit and tree. Reapply the reviewed fourteen-file Item A
+   patch on that commit in scratch. Require the same paths and byte-identical
+   base-relative diff with SHA-256
+   `bb79d84e89ecc4ca4826662bffac6533a6f045788890250d65266c7f65d352bf`.
+   Re-pin the base, candidate tree, and diff SHA-256 and independently review
+   those exact pins before requesting publication approval. Stop on drift.
+2. With separate owner approval for that exact re-pinned candidate, Item A
+   may be pushed and opened as a draft PR before a local Full pass. This covers
+   only WO40 Item A and this documented laptop blocker. Every other standing
+   pre-push check and Item A acceptance gate remains required, including both
+   performance thresholds and the original planner as the default. Keep
+   execution policy and test selection intact. This amendment grants no
+   standing exception or authorization to apply `hum-full-validation`.
+3. Use the automatic `pull_request` route in `.github/workflows/validation.yml`.
+   The accepted-base policy selects Full because this Item A patch changes
+   `tools/check_all.ps1`. The workflow calls `ci.yml` with the Windows and
+   Ubuntu Full splits and requires their companion jobs. Before push, readiness,
+   and merge, verify that the newest eligible Main Full passed on both platforms
+   and meets the standing 30-hour freshness rule.
+4. Before readiness and again before merge, require passing hosted Full on
+   Windows and Ubuntu and `Hum required validation` from GitHub App `15368`.
+   Verify the reviewed base and head, exact tested integration SHA and tree,
+   workflow identity, and run and attempt. Require success for the actual
+   platform jobs, including Windows main, corpus and mutations and Ubuntu main
+   and corpus.
+5. Retain these actual output lines from the `Run Hum preflight` step log
+   of the same Windows Full main job on that integration:
+
+   - `phase_progress: wo25-unit-c-equivalence-powershell completed`
+   - `test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok`
+   - `Windows Full part completed: main`
+
+   Use the phase observer output and the executed test and footer output
+   relayed by that step. Exclude echoed validator script text. The split main
+   footer is the completion marker for this job. Keep the PR draft while a
+   gate is pending. Stop on drift, failure, or missing or ambiguous evidence.
+   Merge only with owner
+   approval through normal branch protection using the exact reviewed head.
+
 ## Current authorization gate
 
 Ocean approved preparing and independently reviewing the record-only WO40 rotation and recording the exact diagnostic allocations and future implementation scope.
