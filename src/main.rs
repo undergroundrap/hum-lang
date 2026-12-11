@@ -126,7 +126,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    run_with_args(env::args_os().skip(1).collect())
+}
+
+fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
     if args.is_empty()
         || args
             .iter()
@@ -383,7 +386,8 @@ fn run() -> Result<ExitCode, String> {
              raw_args,
              grant_policy,
              native_layout,
-             native_feature| {
+             native_feature,
+             body_facts| {
                 if let (Some(layout), Some(feature)) = (native_layout, native_feature) {
                     let result = match feature {
                         native_program::NativeProgramFeature::IntegerSign(authority) => {
@@ -438,6 +442,7 @@ fn run() -> Result<ExitCode, String> {
                     &mut output_adapter,
                     &mut replay_adapter,
                     !options.run_native && entry.is_none(),
+                    body_facts,
                 )
             },
         )?;
@@ -454,6 +459,7 @@ fn run() -> Result<ExitCode, String> {
     // produce `loaded`; later stages are pushed as they actually run.
     let track_check_stages = options.command == "check";
     let mut list_replace_types = Vec::new();
+    let mut text_row_index_types = Vec::new();
     let mut check_stages: Vec<&'static str> = Vec::new();
     if track_check_stages {
         // Decision 0030 (Codex review): the `stages` list reflects actual
@@ -538,6 +544,12 @@ fn run() -> Result<ExitCode, String> {
         )?;
         diagnostics.extend(outcome.diagnostics);
         list_replace_types = outcome.list_replace_types;
+        text_row_index_types = outcome.text_row_index;
+        check_observation::observe!(observer, {
+            if observer.omit_index_types {
+                text_row_index_types.clear();
+            }
+        });
         check_stages.push("full_type_check");
     }
     validate_aq_diagnostic_occurrences(&program, &diagnostics, &diagnostic_occurrences)?;
@@ -592,7 +604,11 @@ fn run() -> Result<ExitCode, String> {
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
     {
-        let admission = ownership_check::list_replace_admission(&program);
+        let source = ownership_check::text_row_index_source(&program);
+        let shared = source
+            .as_ref()
+            .map(ownership_check::IndexOwnershipSource::prepare);
+        let admission = ownership_check::list_replace_admission(&program, shared.as_ref());
         if admission.diagnostics.is_empty()
             && let Some(span) = admission.untyped_site(&list_replace_types)
         {
@@ -608,6 +624,23 @@ fn run() -> Result<ExitCode, String> {
             diagnostics.push(diagnostic);
         }
         diagnostics.extend(admission.diagnostics);
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+            && let Some(shared) = &shared
+        {
+            let admission = ownership_check::text_row_index_admission(
+                &program,
+                shared,
+                &text_row_index_types,
+                None,
+                true,
+            );
+            diagnostics.extend(project_owned_occurrences(
+                admission.diagnostics,
+                &mut diagnostic_occurrences,
+            )?);
+        }
     }
     let has_errors = diagnostics
         .iter()
@@ -634,10 +667,14 @@ fn run() -> Result<ExitCode, String> {
                             .count()
                     );
                 }
-                CheckFormat::Json => print!(
-                    "{}",
-                    diagnostics::check_json(&program, &diagnostics, &check_stages)
-                ),
+                CheckFormat::Json => {
+                    let json = diagnostics::check_json(&program, &diagnostics, &check_stages);
+                    check_observation::observe!(observer, {
+                        observer.json.clone_from(&json);
+                        observer.stages.clone_from(&check_stages);
+                    });
+                    print!("{json}");
+                }
             }
             if options.show_timings {
                 print_timings(&loaded.timings, loaded.total);
@@ -1285,6 +1322,7 @@ where
         &operator_grant::OperatorGrantPolicy,
         Option<&app_entry::CanonicalNativeLayout<'_>>,
         Option<&native_program::NativeProgramFeature>,
+        Option<full_type_check::BuiltinBodyFacts>,
     ) -> Result<run::RunReport, Vec<DiagnosticOccurrence>>,
 {
     let LoadedProgram {
@@ -1374,6 +1412,7 @@ where
     }
 
     let mut unchecked_preflight_report = None;
+    let mut body_facts = None;
     if entry.is_none() && app_analysis.entry.is_some() {
         if resolve::resolve_has_errors(&program, &diagnostics) {
             return Ok(RunCommandExecution {
@@ -1403,20 +1442,36 @@ where
                 total,
             });
         }
-        let preflight = full_type_check::full_type_check_summary(&program, &diagnostics);
+        let mut indexed_failure = None;
+        let preflight = if ownership_check::text_row_index_maybe_used(&program) {
+            let (summary, facts, failure) =
+                full_type_check::full_type_check_run_facts(&program, &diagnostics);
+            body_facts = Some(facts);
+            indexed_failure = failure;
+            summary
+        } else {
+            full_type_check::full_type_check_summary(&program, &diagnostics)
+        };
         if preflight.blocking_issues > 0
             && preflight.blocking_issues == preflight.unchecked_statements
         {
             // An unchecked row blocks execution but carries no error diagnostic.
             // Keep the entire report, including any unrelated unchecked rows.
             // The authenticated indexed target can add a source-located refusal.
-            unchecked_preflight_report = Some(full_type_check::full_type_check_text(
-                &program,
-                &diagnostics,
+            unchecked_preflight_report = Some(indexed_failure.take().map_or_else(
+                || full_type_check::full_type_check_text(&program, &diagnostics),
+                |(report, _)| report,
             ));
         } else if preflight.blocking_issues > 0 {
-            if full_type_check::full_type_check_has_only_predicate_errors(&program, &diagnostics)
-                && let Some(app_entry) = app_analysis.entry.as_ref()
+            if indexed_failure.as_ref().map_or_else(
+                || {
+                    full_type_check::full_type_check_has_only_predicate_errors(
+                        &program,
+                        &diagnostics,
+                    )
+                },
+                |(_, only_predicate)| *only_predicate,
+            ) && let Some(app_entry) = app_analysis.entry.as_ref()
             {
                 let predicate_diagnostics = predicate::analyze_program(&program)
                     .reachable_diagnostics(&program, app_entry.task, Some(app_entry.app));
@@ -1437,7 +1492,10 @@ where
             }
             return Ok(RunCommandExecution {
                 disposition: RunCommandDisposition::Text {
-                    text: full_type_check::full_type_check_text(&program, &diagnostics),
+                    text: indexed_failure.map_or_else(
+                        || full_type_check::full_type_check_text(&program, &diagnostics),
+                        |(report, _)| report,
+                    ),
                     exit_code: 1,
                 },
                 diagnostics,
@@ -1573,6 +1631,7 @@ where
             .as_ref()
             .and_then(|analysis| analysis.layout.as_ref()),
         native_feature.as_ref(),
+        body_facts,
     );
     let disposition = match completion {
         Ok(report) => RunCommandDisposition::Executed(report),
@@ -1737,7 +1796,8 @@ fn execute_run_command_json(
          raw_args,
          grant_policy,
          native_layout,
-         native_feature| {
+         native_feature,
+         body_facts| {
             let (_exit_code, bytes, report) = run::run_cli_command_capture_json(
                 program,
                 diagnostics,
@@ -1749,6 +1809,7 @@ fn execute_run_command_json(
                 native_layout,
                 native_feature,
                 !options.run_native && entry.is_none(),
+                body_facts,
             )?;
             let failure = if options.run_format == RunFormat::JsonFailureEvidence {
                 report
@@ -4581,6 +4642,17 @@ fn print_help() {
     );
 }
 
+mod check_observation {
+    macro_rules! observe {
+        ($observer:ident, $body:block) => {
+            #[cfg(test)]
+            $crate::tests::observe_check(|$observer| $body);
+        };
+    }
+
+    pub(super) use observe;
+}
+
 #[cfg(test)]
 mod main {
     mod tests {
@@ -4598,8 +4670,10 @@ mod main {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::file_read::{
@@ -4652,6 +4726,90 @@ mod tests {
     #[cfg(not(windows))]
     fn native_trust_attestation_value() -> String {
         "files.read=/hum-session-ab/trusted.bin".to_string()
+    }
+
+    #[derive(Default)]
+    pub(super) struct CheckObservation {
+        pub(super) omit_index_types: bool,
+        pub(super) json: String,
+        pub(super) stages: Vec<&'static str>,
+    }
+
+    thread_local! {
+        static CHECK_OBSERVATION: RefCell<Option<CheckObservation>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe_check(action: impl FnOnce(&mut CheckObservation)) {
+        CHECK_OBSERVATION.with_borrow_mut(|slot| {
+            if let Some(observer) = slot {
+                action(observer);
+            }
+        });
+    }
+
+    fn check_with_observation(
+        args: Vec<OsString>,
+        omit_index_types: bool,
+    ) -> (ExitCode, CheckObservation) {
+        struct ResetObservation;
+        impl Drop for ResetObservation {
+            fn drop(&mut self) {
+                CHECK_OBSERVATION.take();
+            }
+        }
+
+        CHECK_OBSERVATION.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "check observers must not nest");
+            *slot = Some(CheckObservation {
+                omit_index_types,
+                ..Default::default()
+            });
+        });
+        let _reset = ResetObservation;
+        let code = super::run_with_args(args).unwrap();
+        (
+            code,
+            CHECK_OBSERVATION.take().expect("check observer installed"),
+        )
+    }
+
+    #[test]
+    fn check_projects_missing_row_index_facts_through_default_dispatch() {
+        let path = std::env::temp_dir().join(format!("hum-wo40-check-{}.hum", std::process::id()));
+        let exercise = |omit_index_types| {
+            check_with_observation(
+                vec![
+                    "check".into(),
+                    "--format=json".into(),
+                    path.clone().into_os_string(),
+                ],
+                omit_index_types,
+            )
+        };
+        std::fs::write(&path, "task probe() -> Unit {\n  does:\n    change index = text_row_index_new()\n    return\n}\n").unwrap();
+        let (accepted, normal) = exercise(false);
+        let (refused, missing) = exercise(true);
+        assert_eq!(accepted, ExitCode::SUCCESS);
+        assert_eq!(refused, ExitCode::from(1));
+        assert_eq!(
+            missing.json.matches("\"H0810\"").count(),
+            1,
+            "{}",
+            missing.json
+        );
+        assert!(missing.json.contains("\"line\": 3"), "{}", missing.json);
+        assert_eq!(missing.stages, normal.stages);
+        std::fs::write(
+            &path,
+            "task probe() -> Unit {\n  does:\n    let untouched = 42\n    return\n}\n",
+        )
+        .unwrap();
+        let (accepted, normal) = exercise(false);
+        let (same, unaffected) = exercise(true);
+        assert_eq!(accepted, ExitCode::SUCCESS);
+        assert_eq!(same, accepted);
+        assert_eq!(unaffected.json, normal.json);
+        assert_eq!(unaffected.stages, missing.stages);
     }
 
     #[test]
@@ -5006,7 +5164,7 @@ mod tests {
                 Some("revise"),
                 &[OsString::from("0")],
                 &crate::operator_grant::OperatorGrantPolicy::default(),
-                |_, _, _, _, _, _, _, _| panic!("indexed target refusal must precede dispatch"),
+                |_, _, _, _, _, _, _, _, _| panic!("indexed target refusal must precede dispatch"),
             )
             .expect("admission composes the sealed diagnostic");
             assert!(matches!(
@@ -5057,7 +5215,7 @@ mod tests {
             None,
             &[],
             &crate::operator_grant::OperatorGrantPolicy::default(),
-            |_, _, _, _, _, _, _, _| {
+            |_, _, _, _, _, _, _, _, _| {
                 runner_calls += 1;
                 panic!("invalid app must block before the runner")
             },
@@ -5108,7 +5266,7 @@ mod tests {
             None,
             &[],
             &crate::operator_grant::OperatorGrantPolicy::default(),
-            |_, _, _, _, _, _, _, _| {
+            |_, _, _, _, _, _, _, _, _| {
                 runner_calls += 1;
                 panic!("multiple apps must block before the runner")
             },
@@ -5205,7 +5363,7 @@ mod tests {
             None,
             &[],
             &grant_policy,
-            |program, _, occurrences, entry, raw_args, grant_policy, _, _| {
+            |program, _, occurrences, entry, raw_args, grant_policy, _, _, _| {
                 passed_authority = Some(occurrences.clone());
                 Ok(crate::run::run_program_with_occurrences_and_test_adapters(
                     program,

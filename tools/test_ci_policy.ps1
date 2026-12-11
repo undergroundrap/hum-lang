@@ -1569,7 +1569,7 @@ Assert-Policy ($PidMismatch.Count -eq 1 -and $PidMismatch[0].Clauses[0].Item2.St
 # These pins protect the mechanically shared bodies from silent omissions.
 # They are source-closure evidence, never a claim that the full corpus ran.
 $CompilerBodies=@{
-  'Invoke-HumCompilerFrontChecks'='054ce4823b47995185d0e76fec869088c3b1e40cb231e25b164f24e022e25647'
+  'Invoke-HumCompilerFrontChecks'='ecbf1bc3a9143b7ecc3cf71a6d1f9a297fe5bd55cc2a214790fac861f10259b9'
   'Get-AqRustProductionSource'='51fe78de6bd0fe820c67ca238ed344ed8f45a12f9d74b34b8109d9a9ac6ac379'
   'Invoke-HumWo22Wo23MutationCampaigns'='853630100c06b135c7a806576ce280de12b9b7634872b24a1d62d5ffab967ec4'
   'Invoke-HumCompilerCorpusChecks'='6a707093921c181bf9a85a1104c7ffb09cdf6b6418ce52b9a3faaa1ff9f31e25'

@@ -1869,6 +1869,51 @@ diagnostic_causes!(
         "shared_preflight",
         "indexed_set_target",
         "indexed_set_target_route"
+    ),
+    (
+        196,
+        "reserved_text_row_index_name_redeclared_v0",
+        RESERVED_TEXT_ROW_INDEX_NAME,
+        "front_end_semantics",
+        "check",
+        "intent_source_node",
+        "intent_check_route"
+    ),
+    (
+        197,
+        "text_row_index_opaque_use_not_supported_v0",
+        TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        "ownership_borrowing",
+        "ownership_check",
+        "ownership_relationship",
+        "ownership_place_route"
+    ),
+    (
+        198,
+        "text_row_index_operand_form_not_admitted_v0",
+        TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        "ownership_borrowing",
+        "ownership_check",
+        "ownership_relationship",
+        "ownership_place_route"
+    ),
+    (
+        199,
+        "text_row_index_operand_alias_conflict_v0",
+        TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        "ownership_borrowing",
+        "ownership_check",
+        "ownership_relationship",
+        "ownership_place_route"
+    ),
+    (
+        200,
+        "text_row_index_admission_facts_unavailable_v0",
+        TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        "ownership_borrowing",
+        "ownership_check",
+        "ownership_relationship",
+        "ownership_place_route"
     )
 );
 
@@ -2211,6 +2256,8 @@ const fn historical_public_ordinal(key: DiagnosticCodeKey) -> u16 {
         101 => 101,
         102 => 102,
         103 => 103,
+        104 => 104,
+        105 => 105,
         _ => u16::MAX,
     }
 }
@@ -3072,6 +3119,15 @@ diagnostic_code_allocations!(
         "type_check"
     ),
     (
+        104,
+        RESERVED_TEXT_ROW_INDEX_NAME,
+        "H0647",
+        "reserved TextRowIndex name redeclared",
+        FRONT_END_SEMANTICS,
+        "front_end_semantics",
+        "check"
+    ),
+    (
         60,
         UNCHECKED_PROSE_CONTRACT,
         "H0701",
@@ -3184,6 +3240,15 @@ diagnostic_code_allocations!(
         UNSUPPORTED_WRITABLE_ALIAS,
         "H0809",
         "unsupported writable alias",
+        OWNERSHIP_BORROWING,
+        "ownership_borrowing",
+        "ownership_check"
+    ),
+    (
+        105,
+        TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        "H0810",
+        "TextRowIndex use is not admitted",
         OWNERSHIP_BORROWING,
         "ownership_borrowing",
         "ownership_check"
@@ -3955,6 +4020,18 @@ pub const DIAGNOSTICS: &[DiagnosticInfo] = &[
         default_severity: Severity::Error,
         explanation: "A `set` statement targets a direct indexed element of a binding. Hum refuses the assignment before execution.",
         repair: "Assign a replacement list to the whole binding.",
+    },
+    DiagnosticInfo {
+        code: DiagnosticCode::RESERVED_TEXT_ROW_INDEX_NAME,
+        default_severity: Severity::Error,
+        explanation: "A declaration redeclares the reserved TextRowIndex type or one of its three builtins.",
+        repair: "Rename the user declaration.",
+    },
+    DiagnosticInfo {
+        code: DiagnosticCode::TEXT_ROW_INDEX_ADMISSION_REFUSED,
+        default_severity: Severity::Error,
+        explanation: "An opaque index use or operand falls outside the checked local ownership rules, or its required admission facts are unavailable.",
+        repair: "Create the index in an owned task-local change binding and use it through the checked insert and lookup operands.",
     },
 ];
 
@@ -4977,12 +5054,12 @@ mod tests {
     #[test]
     fn canonical_registry_and_checked_projections_are_valid() {
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 101);
+        assert_eq!(summary.active_codes, 103);
         assert_eq!(summary.retired_codes, 3);
         assert_eq!(summary.reserved_families, 3);
         assert_eq!(validate_static_registry(), Ok(summary));
         validate_checked_documents(&checked_documents()).expect("checked documents");
-        assert_eq!(DIAGNOSTIC_CAUSES.len(), 195);
+        assert_eq!(DIAGNOSTIC_CAUSES.len(), 200);
         assert_eq!(DIAGNOSTIC_PRECEDENCE.len(), 9);
         for dominant in super::H090_CAUSES {
             for suppressed in super::H1401_CAUSES.iter().chain(super::H1402_CAUSES.iter()) {
@@ -5056,7 +5133,7 @@ mod tests {
         assert!(causes.iter().all(|cause| {
             cause.semantic_owner == "native_program" && cause.owning_stage == "native_admission"
         }));
-        assert_eq!(all().len(), 104);
+        assert_eq!(all().len(), 106);
     }
 
     #[test]
@@ -5094,7 +5171,7 @@ mod tests {
                 .iter()
                 .filter(|cause| cause.code.as_str().starts_with("H08"))
                 .count(),
-            37
+            41
         );
         for (index, cause) in causes.iter().enumerate() {
             assert!(!causes[..index].iter().any(|other| other.code == cause.code));
@@ -5587,7 +5664,7 @@ mod tests {
         assert_eq!(cause.key.ordinal(), 192);
 
         let summary = validate_static_registry().expect("canonical registry");
-        assert_eq!(summary.active_codes, 101);
+        assert_eq!(summary.active_codes, 103);
         assert_eq!(summary.retired_codes, 3);
     }
 

@@ -859,6 +859,28 @@ binding. Iteration over a distinct list is allowed. The builtin belongs to
 the task body. Predicate v2 and the H0013 rejection for indexed `set` retain
 their existing rules.
 
+Use `change index: TextRowIndex = text_row_index_new()` in an interpreted
+task body. The exact inferred type also works. The fresh index belongs to
+that local. It cannot be copied, reassigned, passed to a task, stored,
+returned, or used in a predicate.
+
+`text_row_index_insert(change index, key, row)` takes an exact `Text` key
+and a `UInt` position. It returns `true` when it adds the key. A duplicate
+returns `false` and preserves the original position. Empty keys are valid.
+Case, whitespace, and distinct Unicode representations remain distinct.
+
+`text_row_index_lookup(borrow index, key, change row)` writes the position
+to an initialized local `change UInt` and returns `true` on a hit. A miss
+returns `false` and preserves the output and the index. Check the Boolean
+before using the output. Position zero is valid. The caller establishes
+what the position means and checks its bounds against any row list.
+
+Default checking and both interpreted run entry paths require checked,
+direct operand bindings or the supported read literals. Invalid ownership
+or missing admission evidence refuses before execution. Native index
+lookups and insertions access the table directly. Insertion can allocate or
+rehash entries, and ordinary contract snapshots have their own cost.
+
 The interpreted CLI with no `--entry` checks the selected standalone task
 for H0646 after existing preflight and argument validation. It refuses before
 execution with exit 1 and a JSON outcome of `not_executed`. An explicit

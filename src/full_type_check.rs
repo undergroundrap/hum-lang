@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::ast::{Item, Param, Program, Section};
+use crate::ast::{Item, Param, Program, Section, Task};
 use crate::callable::{self, CallableAnalysis};
 use crate::core_body::{self, BodyStatement};
 use crate::core_contract;
@@ -132,6 +132,28 @@ struct TypedStatement {
     prior_blocker: Option<crate::diagnostic::PriorBlockerRef>,
     diagnostic_occurrence: Option<DiagnosticOccurrence>,
     list_replacements: Vec<ListReplaceType>,
+    text_row_index: Vec<TextRowIndexType>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TextRowIndexType {
+    pub(crate) node: String,
+    pub(crate) diagnostic: Option<DiagnosticOccurrence>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct BuiltinBodyFacts {
+    pub(crate) list_replace_types: Vec<ListReplaceType>,
+    pub(crate) text_row_index: Vec<TextRowIndexType>,
+}
+
+fn builtin_body_facts(report: FullTypeCheckReport) -> BuiltinBodyFacts {
+    let mut facts = BuiltinBodyFacts::default();
+    for statement in report.items.into_iter().flat_map(|item| item.statements) {
+        facts.list_replace_types.extend(statement.list_replacements);
+        facts.text_row_index.extend(statement.text_row_index);
+    }
+    facts
 }
 
 #[derive(Debug)]
@@ -332,6 +354,7 @@ pub fn full_type_check_has_errors(program: &Program, diagnostics: &[Diagnostic])
 pub(crate) struct CheckStageOutcome {
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) list_replace_types: Vec<ListReplaceType>,
+    pub(crate) text_row_index: Vec<TextRowIndexType>,
 }
 
 pub(crate) fn check_stage_outcome(
@@ -339,24 +362,33 @@ pub(crate) fn check_stage_outcome(
     diagnostics: &[Diagnostic],
     has_default_app_entry: bool,
 ) -> Result<CheckStageOutcome, String> {
+    check_stage_outcome_with_scope(program, diagnostics, has_default_app_entry, false)
+}
+
+pub(crate) fn check_stage_outcome_with_scope(
+    program: &Program,
+    diagnostics: &[Diagnostic],
+    has_default_app_entry: bool,
+    defer_index_mismatches: bool,
+) -> Result<CheckStageOutcome, String> {
     let report = build_report(program, diagnostics);
-    let mut outcome = check_stage_outcome_from_report(&report, has_default_app_entry)?;
-    outcome.list_replace_types = report
-        .items
-        .into_iter()
-        .flat_map(|item| item.statements)
-        .flat_map(|statement| statement.list_replacements)
-        .collect();
+    let mut outcome =
+        check_stage_outcome_from_report(&report, has_default_app_entry, defer_index_mismatches)?;
+    let facts = builtin_body_facts(report);
+    outcome.list_replace_types = facts.list_replace_types;
+    outcome.text_row_index = facts.text_row_index;
     Ok(outcome)
 }
 
 fn check_stage_outcome_from_report(
     report: &FullTypeCheckReport,
     has_default_app_entry: bool,
+    defer_index_mismatches: bool,
 ) -> Result<CheckStageOutcome, String> {
     let mut out = CheckStageOutcome {
         diagnostics: Vec::new(),
         list_replace_types: Vec::new(),
+        text_row_index: Vec::new(),
     };
     for item in &report.items {
         for statement in &item.statements {
@@ -380,6 +412,18 @@ fn check_stage_outcome_from_report(
             // Status first: a rejected statement is a demonstrated error
             // regardless of whether it carries a diagnostic code.
             if !is_rejected_statement_status(statement.status) {
+                continue;
+            }
+            if defer_index_mismatches
+                && statement.text_row_index.iter().any(|site| {
+                    site.diagnostic.as_ref().is_some_and(|occurrence| {
+                        occurrence.diagnostic().code == DiagnosticCode::STATEMENT_TYPE_MISMATCH
+                    })
+                })
+            {
+                // Explicit entry still uses the ordinary list replacement
+                // preflight. Only the new index-dependent mismatch follows
+                // selected and reachable body admission.
                 continue;
             }
             let Some(code_spelling) = statement.diagnostic_code else {
@@ -464,6 +508,10 @@ pub fn full_type_check_has_only_predicate_errors(
     diagnostics: &[Diagnostic],
 ) -> bool {
     let report = build_report(program, diagnostics);
+    has_only_predicate_errors(&report)
+}
+
+fn has_only_predicate_errors(report: &FullTypeCheckReport) -> bool {
     report.rejected_predicates() > 0
         && report.source_errors == 0
         && report.type_check_summary.resolver_errors == 0
@@ -480,6 +528,35 @@ pub fn full_type_check_summary(
 ) -> FullTypeCheckSummary {
     let report = build_report(program, diagnostics);
     summary_from_report(&report)
+}
+
+pub(crate) fn full_type_check_run_facts(
+    program: &Program,
+    diagnostics: &[Diagnostic],
+) -> (
+    FullTypeCheckSummary,
+    BuiltinBodyFacts,
+    Option<(String, bool)>,
+) {
+    let report = build_report(program, diagnostics);
+    let summary = summary_from_report(&report);
+    let failure = (summary.blocking_issues > 0).then(|| {
+        (
+            text_from_report(&report),
+            has_only_predicate_errors(&report),
+        )
+    });
+    (summary, builtin_body_facts(report), failure)
+}
+
+pub(crate) fn explicit_entry_index_types(
+    program: &Program,
+    reachable: &[&Task],
+) -> BuiltinBodyFacts {
+    let (report, ()) = crate::resolve::with_program_resolution(program, || {
+        build_report_with_scope(program, &[], Some(reachable), |_| ())
+    });
+    builtin_body_facts(report)
 }
 
 fn summary_from_report(report: &FullTypeCheckReport) -> FullTypeCheckSummary {
@@ -528,6 +605,10 @@ pub(crate) fn validate_typed_failure_prior_blockers(
 
 pub fn full_type_check_text(program: &Program, diagnostics: &[Diagnostic]) -> String {
     let report = build_report(program, diagnostics);
+    text_from_report(&report)
+}
+
+fn text_from_report(report: &FullTypeCheckReport) -> String {
     let mut out = String::new();
     out.push_str(&format!("Hum full type check ({FULL_TYPE_CHECK_SCHEMA})\n"));
     out.push_str(&format!(
@@ -740,6 +821,17 @@ fn build_report_with<R>(
     diagnostics: &[Diagnostic],
     consume: impl for<'report> FnOnce(FullTypeEffectReportAccess<'report>) -> R,
 ) -> (FullTypeCheckReport, R) {
+    crate::resolve::with_program_resolution(program, || {
+        build_report_with_scope(program, diagnostics, None, consume)
+    })
+}
+
+fn build_report_with_scope<R>(
+    program: &Program,
+    diagnostics: &[Diagnostic],
+    runtime_scope: Option<&[&Task]>,
+    consume: impl for<'report> FnOnce(FullTypeEffectReportAccess<'report>) -> R,
+) -> (FullTypeCheckReport, R) {
     let type_check_summary = type_check::type_check_summary(program, diagnostics);
     let callables = callable::analyze_program(program);
     let source_errors = diagnostics
@@ -776,6 +868,7 @@ fn build_report_with<R>(
             let context = FullTypeCollectionContext {
                 program,
                 blocked,
+                runtime_scope,
                 failure_analysis: &failure_analysis,
                 field_types: &field_types,
                 callables: &callables,
@@ -999,6 +1092,7 @@ pub(crate) fn diagnostic_occurrence_set_from_source(
 struct FullTypeCollectionContext<'a, 'report> {
     program: &'a Program,
     blocked: bool,
+    runtime_scope: Option<&'a [&'a Task]>,
     failure_analysis: &'a ProgramFailureAnalysis,
     field_types: &'a FieldTypeMap,
     callables: &'a CallableAnalysis,
@@ -1013,10 +1107,14 @@ fn collect_items(
     out: &mut Vec<FullTypeItem>,
 ) {
     for item in items {
-        if let Some(typed_item) = type_item(
+        if context.runtime_scope.is_none_or(|reachable| {
+            matches!(item, Item::Task(task) if reachable.iter().any(|selected| std::ptr::eq(task, *selected)))
+        }) && let Some(typed_item) = type_item(
             context.program,
             item,
-            context.blocked,
+            // Explicit entry has already cleared its reachable prerequisite
+            // checks. The file-wide aggregate can include unrelated bodies.
+            context.blocked && context.runtime_scope.is_none(),
             task_returns,
             task_signatures,
             context.failure_analysis,
@@ -1078,6 +1176,11 @@ fn type_item(
         } else {
             Vec::new()
         };
+        let mut text_row_index = if !blocked && statement.text.contains("text_row_index_") {
+            text_row_index_types(statement, parsed, &scopes, task_returns, field_types)
+        } else {
+            Vec::new()
+        };
         let mut typed = type_statement(
             &item_identity,
             item,
@@ -1099,6 +1202,32 @@ fn type_item(
         if typed.status.starts_with("accepted_") {
             typed.list_replacements = list_replacements;
         }
+        if typed.diagnostic_code == Some(DiagnosticCode::STATEMENT_TYPE_MISMATCH.as_str())
+            && let Some(index) = text_row_index
+                .first_mut()
+                .filter(|index| index.diagnostic.is_none())
+        {
+            index.diagnostic = Some(
+                DiagnosticOccurrence::registered_cause(
+                    crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(193),
+                    Diagnostic::error(
+                        DiagnosticCode::STATEMENT_TYPE_MISMATCH,
+                        typed
+                            .help
+                            .as_deref()
+                            .unwrap_or("the index expression does not match the statement type"),
+                        Some(parsed.span.clone()),
+                    ),
+                    format!(
+                        "row-index-statement-type:{}",
+                        parsed.source_node_id.as_str()
+                    ),
+                    vec![format!("statement={}", parsed.source_node_id.as_str())],
+                )
+                .expect("row index statement types must use the registered mismatch cause"),
+            );
+        }
+        typed.text_row_index = text_row_index;
         statements.push(typed);
     }
     let status = item_status(&statements, blocked);
@@ -1143,7 +1272,36 @@ fn type_statement(
         );
     }
 
+    if statement.reason == Some("binding_missing_initializer")
+        && crate::ownership_check::row_index_declared_type(&statement.text)
+    {
+        return typed_statement(
+            statement,
+            index,
+            None,
+            None,
+            None,
+            "accepted_no_expression_type_obligation_v0",
+            Some("opaque_index_declaration_deferred_to_ownership_v0"),
+        );
+    }
+
     if statement.status == "unsupported_v0" {
+        if statement.text.contains("text_row_index_")
+            && crate::resolve::text_row_index_calls(std::slice::from_ref(parsed))
+                .next()
+                .is_some()
+        {
+            return typed_statement(
+                statement,
+                index,
+                None,
+                None,
+                None,
+                "accepted_no_expression_type_obligation_v0",
+                Some("unsupported_index_context_deferred_to_ownership_v0"),
+            );
+        }
         let mut typed = typed_statement(
             statement,
             index,
@@ -1498,6 +1656,28 @@ fn type_statement(
         return typed;
     }
 
+    if (statement.text.contains("text_row_index_")
+        && crate::resolve::parsed_statement_roots(parsed)
+            .into_iter()
+            .any(|root| unchecked_index_value(root, scopes)))
+        || crate::resolve::unsupported_grouped_callees(parsed).any(|(_, token)| {
+            scopes.lookup(&token.spelling).map_or_else(
+                || crate::resolve::TextRowIndexOp::from_name(&token.spelling).is_some(),
+                |fact| fact.type_text == "TextRowIndex",
+            )
+        })
+    {
+        return typed_statement(
+            statement,
+            index,
+            None,
+            None,
+            None,
+            "accepted_no_expression_type_obligation_v0",
+            Some("opaque_builtin_value_deferred_to_ownership_v0"),
+        );
+    }
+
     // WO28 #13: a `for each` header over `List T` binds its loop variable
     // as `T`. Every unprovable shape fails closed into the generic path,
     // which keeps the current unchecked status.
@@ -1564,6 +1744,12 @@ fn type_statement(
         _ => None,
     };
     let actual = verified_actual.or(callable_actual).or_else(|| {
+        if statement.text.contains("text_row_index_")
+            && let [root] = crate::resolve::parsed_statement_roots(parsed).as_slice()
+            && let Some(op) = index_call_result_type(root)
+        {
+            return Some(type_fact(op.return_type(), "text_row_index_builtin_v0"));
+        }
         expression_text.as_deref().and_then(|expression| {
             infer_expression_type(expression, scopes, task_returns, field_types)
         })
@@ -1832,6 +2018,7 @@ fn typed_statement(
         prior_blocker: None,
         diagnostic_occurrence: None,
         list_replacements: Vec::new(),
+        text_row_index: Vec::new(),
     };
     // BDFL-authorized (Decision 0030 correction): the full-type statement
     // mismatch is a demonstrated rejection that now carries registered
@@ -2864,6 +3051,9 @@ fn infer_expression_type(
         return Some(fact);
     }
     if let Some((callee, _args)) = split_call(text) {
+        if let Some(op) = crate::resolve::TextRowIndexOp::from_name(callee) {
+            return Some(type_fact(op.return_type(), "text_row_index_builtin_v0"));
+        }
         if callee == "list_append" {
             return Some(type_fact("Unit", "list_append_builtin_v0"));
         }
@@ -2873,6 +3063,134 @@ fn infer_expression_type(
         return task_returns.get(&name_key(callee)).cloned();
     }
     place_type_fact(text, scopes, field_types)
+}
+
+fn index_call_result_type(
+    expression: &crate::ast::CanonicalExpression,
+) -> Option<crate::resolve::TextRowIndexOp> {
+    use crate::ast::CanonicalExpressionKind;
+    match &expression.kind {
+        CanonicalExpressionKind::Group(inner) => index_call_result_type(inner),
+        CanonicalExpressionKind::Call { callee, .. } => match &callee.kind {
+            CanonicalExpressionKind::Identifier(name) => {
+                crate::resolve::TextRowIndexOp::from_name(name)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unchecked_index_value(
+    expression: &crate::ast::CanonicalExpression,
+    scopes: &TypeScopeStack<TypeFact>,
+) -> bool {
+    use crate::ast::CanonicalExpressionKind;
+    if let Some(name) = crate::resolve::text_row_index_value_name(expression) {
+        return scopes.lookup(name).is_none();
+    }
+    match &expression.kind {
+        CanonicalExpressionKind::Call { callee, arguments } => {
+            (matches!(callee.kind, CanonicalExpressionKind::Group(_))
+                && crate::resolve::text_row_index_value_name(callee)
+                    .is_some_and(|name| scopes.lookup(name).is_none()))
+                || arguments
+                    .iter()
+                    .any(|arg| unchecked_index_value(arg, scopes))
+        }
+        _ => canonical_child_expressions(expression)
+            .into_iter()
+            .any(|child| unchecked_index_value(child, scopes)),
+    }
+}
+
+fn text_row_index_types(
+    statement: &BodyStatement,
+    parsed: &crate::ast::ParsedBodyStatement,
+    scopes: &TypeScopeStack<TypeFact>,
+    task_returns: &BTreeMap<String, TypeFact>,
+    fields: &FieldTypeMap,
+) -> Vec<TextRowIndexType> {
+    let empty_slots = expression_text_for_statement(statement)
+        .map(|text| {
+            typed_failure::calls_in_expression(text)
+                .iter()
+                .filter(|call| {
+                    crate::resolve::TextRowIndexOp::from_name(&call.callee).is_some()
+                        && call
+                            .argument_text()
+                            .is_some_and(typed_failure::has_stray_empty_argument)
+                })
+                .filter_map(|call| typed_failure::call_span_in_statement(statement, call))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    crate::resolve::text_row_index_calls(std::slice::from_ref(parsed))
+        .filter_map(|(_, op, name, call, args)| {
+            let node = call.node_id.as_str();
+            let span = &call.range.start;
+            let expected = op.parameter_types();
+            let issue =
+                if args.len() != expected.len() || empty_slots.contains(&portable_span(span)) {
+                    Some((
+                        188,
+                        DiagnosticCode::INVALID_CALL_ARITY,
+                        format!(
+                            "Call `{name}` with exactly {} arguments and no empty slots.",
+                            expected.len()
+                        ),
+                    ))
+                } else {
+                    let mut issue = None;
+                    let mut unavailable = false;
+                    for (index, (arg, ty)) in args.iter().zip(expected).enumerate() {
+                        let actual = classify_argument_type(arg, scopes, task_returns, fields);
+                        if actual == CanonicalArgumentType::Unknown {
+                            unavailable = true;
+                            continue;
+                        }
+                        if *ty == "UInt" && negative_int_literal_through_group(arg) {
+                            issue = Some((
+                                192,
+                                DiagnosticCode::NEGATIVE_UINT_LITERAL,
+                                format!(
+                                    "Argument {} of `{name}` requires a non-negative `UInt`.",
+                                    index + 1
+                                ),
+                            ));
+                            break;
+                        } else if !argument_type_compatible(ty, &actual, true) {
+                            issue = Some((
+                                191,
+                                DiagnosticCode::INVALID_CALL_ARGUMENT_TYPE,
+                                format!(
+                                    "Argument {} of `{name}` requires `{ty}`, found `{}`.",
+                                    index + 1,
+                                    canonical_argument_type_name(&actual)
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                    if unavailable && issue.is_none() {
+                        return None;
+                    }
+                    issue
+                };
+            Some(TextRowIndexType {
+                node: node.to_string(),
+                diagnostic: issue.map(|(cause, code, message)| {
+                    DiagnosticOccurrence::registered_cause(
+                        crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(cause),
+                        Diagnostic::error(code, message, Some(span.clone())),
+                        format!("text-row-index-type:{node}"),
+                        vec![format!("call={node}")],
+                    )
+                    .expect("row index type failures must use registered full-type causes")
+                }),
+            })
+        })
+        .collect()
 }
 
 fn infer_additive_expression_type(
@@ -5360,7 +5678,7 @@ app probe {
             }
         }
         assert!(corrupted, "fixture must produce a rejected statement");
-        let result = check_stage_outcome_from_report(&report, false);
+        let result = check_stage_outcome_from_report(&report, false, false);
         assert!(
             result.is_err(),
             "missing diagnostic code must fail closed, not produce Ok"
@@ -5399,7 +5717,7 @@ app probe {
             }
         }
         assert!(corrupted, "fixture must produce a rejected statement");
-        let result = check_stage_outcome_from_report(&report, false);
+        let result = check_stage_outcome_from_report(&report, false, false);
         assert!(
             result.is_err(),
             "unknown code spelling must fail closed, not produce Ok"
