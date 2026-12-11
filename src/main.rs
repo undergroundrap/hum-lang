@@ -126,25 +126,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    run_with_args(
-        env::args_os().skip(1).collect(),
-        #[cfg(test)]
-        None,
-    )
+    run_with_args(env::args_os().skip(1).collect())
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct CheckObservation {
-    omit_index_types: bool,
-    json: String,
-    stages: Vec<&'static str>,
-}
-
-fn run_with_args(
-    args: Vec<OsString>,
-    #[cfg(test)] observer: Option<&mut CheckObservation>,
-) -> Result<ExitCode, String> {
+fn run_with_args(args: Vec<OsString>) -> Result<ExitCode, String> {
     if args.is_empty()
         || args
             .iter()
@@ -560,13 +545,11 @@ fn run_with_args(
         diagnostics.extend(outcome.diagnostics);
         list_replace_types = outcome.list_replace_types;
         text_row_index_types = outcome.text_row_index;
-        #[cfg(test)]
-        if observer
-            .as_ref()
-            .is_some_and(|observer| observer.omit_index_types)
-        {
-            text_row_index_types.clear();
-        }
+        check_observation::observe!(observer, {
+            if observer.omit_index_types {
+                text_row_index_types.clear();
+            }
+        });
         check_stages.push("full_type_check");
     }
     validate_aq_diagnostic_occurrences(&program, &diagnostics, &diagnostic_occurrences)?;
@@ -686,11 +669,10 @@ fn run_with_args(
                 }
                 CheckFormat::Json => {
                     let json = diagnostics::check_json(&program, &diagnostics, &check_stages);
-                    #[cfg(test)]
-                    if let Some(observer) = observer {
+                    check_observation::observe!(observer, {
                         observer.json.clone_from(&json);
                         observer.stages.clone_from(&check_stages);
-                    }
+                    });
                     print!("{json}");
                 }
             }
@@ -4660,6 +4642,17 @@ fn print_help() {
     );
 }
 
+mod check_observation {
+    macro_rules! observe {
+        ($observer:ident, $body:block) => {
+            #[cfg(test)]
+            $crate::tests::observe_check(|$observer| $body);
+        };
+    }
+
+    pub(super) use observe;
+}
+
 #[cfg(test)]
 mod main {
     mod tests {
@@ -4677,8 +4670,10 @@ mod main {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::file_read::{
@@ -4733,25 +4728,63 @@ mod tests {
         "files.read=/hum-session-ab/trusted.bin".to_string()
     }
 
-    #[test]
-    fn check_projects_missing_row_index_facts_through_default_dispatch() {
-        use std::process::ExitCode;
-        let path = std::env::temp_dir().join(format!("hum-wo40-check-{}.hum", std::process::id()));
-        let exercise = |omit_index_types| {
-            let mut observer = super::CheckObservation {
+    #[derive(Default)]
+    pub(super) struct CheckObservation {
+        pub(super) omit_index_types: bool,
+        pub(super) json: String,
+        pub(super) stages: Vec<&'static str>,
+    }
+
+    thread_local! {
+        static CHECK_OBSERVATION: RefCell<Option<CheckObservation>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe_check(action: impl FnOnce(&mut CheckObservation)) {
+        CHECK_OBSERVATION.with_borrow_mut(|slot| {
+            if let Some(observer) = slot {
+                action(observer);
+            }
+        });
+    }
+
+    fn check_with_observation(
+        args: Vec<OsString>,
+        omit_index_types: bool,
+    ) -> (ExitCode, CheckObservation) {
+        struct ResetObservation;
+        impl Drop for ResetObservation {
+            fn drop(&mut self) {
+                CHECK_OBSERVATION.take();
+            }
+        }
+
+        CHECK_OBSERVATION.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "check observers must not nest");
+            *slot = Some(CheckObservation {
                 omit_index_types,
                 ..Default::default()
-            };
-            let code = super::run_with_args(
+            });
+        });
+        let _reset = ResetObservation;
+        let code = super::run_with_args(args).unwrap();
+        (
+            code,
+            CHECK_OBSERVATION.take().expect("check observer installed"),
+        )
+    }
+
+    #[test]
+    fn check_projects_missing_row_index_facts_through_default_dispatch() {
+        let path = std::env::temp_dir().join(format!("hum-wo40-check-{}.hum", std::process::id()));
+        let exercise = |omit_index_types| {
+            check_with_observation(
                 vec![
                     "check".into(),
                     "--format=json".into(),
                     path.clone().into_os_string(),
                 ],
-                Some(&mut observer),
+                omit_index_types,
             )
-            .unwrap();
-            (code, observer)
         };
         std::fs::write(&path, "task probe() -> Unit {\n  does:\n    change index = text_row_index_new()\n    return\n}\n").unwrap();
         let (accepted, normal) = exercise(false);
