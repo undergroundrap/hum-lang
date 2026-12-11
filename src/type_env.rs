@@ -18,6 +18,7 @@ const RESERVED_TYPE_ROOTS: &[&str] = &[
     "UInt",
     "Float",
     "Text",
+    "TextRowIndex",
     "Bytes",
     "Path",
     "OutputError",

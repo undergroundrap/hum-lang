@@ -316,6 +316,7 @@ unallocated rather than implicitly free.
 | `H0644` | warning | unsupported else form | `hum check` reports a `} else {` statement that `hum run` does not support. |
 | `H0645` | warning | unchecked record field initializer | `hum check` reports a field whose type could not be checked when that initializer blocks the default app run. |
 | `H0646` | error | text operand to integer addition | An operand to integer `+` in a task body is statically known to be `Text`. Supply integer operands. |
+| `H0647` | error | reserved TextRowIndex name redeclared | A declaration uses a reserved TextRowIndex type or builtin name. Rename the declaration. |
 
 Note: `TextSplitError.SepEmpty` is not a checker diagnostic and holds no H-code.
 It is a runtime typed failure variant raised when a computed (non-literal)
@@ -352,6 +353,7 @@ typed failure. The checker rejects only the directly-written empty literal
 | `H0807` | error | stale view | A local field or element view was used after a recognized invalidating write or list growth; re-borrow after the change or copy the value before the change. |
 | `H0808` | error | writable alias overlap | A direct read, direct write, owner-wide access, or second writable alias may overlap an exact direct-field writable alias before its last syntactic use; use a definitely distinct field or end the alias's last use first. |
 | `H0809` | error | unsupported writable alias | A writable alias escapes or uses a form outside the exact local direct-field, straight-line slice; keep it local and direct or copy the field value. |
+| `H0810` | error | TextRowIndex use is not admitted | An index use or operand is outside the checked local slice, or required admission facts are unavailable. Use an owned index through its checked operands. |
 
 ### Explicit Typed Failure
 

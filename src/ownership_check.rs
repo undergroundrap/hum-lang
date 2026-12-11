@@ -26,6 +26,571 @@ pub const OWNERSHIP_CHECK_SCHEMA: &str = "hum.ownership_check.v0";
 pub const OWNERSHIP_CHECK_MODE: &str = "recognized_core_ownership_gate_v0";
 pub const OWNERSHIP_CHECK_STATUS: &str = "recognized_core_ownership_gate_available_v0";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexBinding {
+    pub(crate) name: String,
+    pub(crate) definition: String,
+    pub(crate) span: Span,
+}
+
+impl From<&ResolveDefinitionSummary> for IndexBinding {
+    fn from(definition: &ResolveDefinitionSummary) -> Self {
+        Self {
+            name: definition.name.clone(),
+            definition: definition.id.clone(),
+            span: definition.source_span.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndexOperand {
+    Binding(IndexBinding),
+    Text(String),
+    UInt(i64),
+}
+
+#[derive(Debug)]
+pub(crate) enum IndexOperation {
+    New(IndexBinding),
+    Insert(IndexBinding, IndexOperand, IndexOperand),
+    Lookup(IndexBinding, IndexOperand, IndexBinding),
+}
+
+#[derive(Default)]
+pub(crate) struct TextRowIndexAdmission {
+    pub(crate) diagnostics: Vec<DiagnosticOccurrence>,
+    pub(crate) operations: BTreeMap<(String, String, usize, usize), IndexOperation>,
+    pub(crate) bindings: BTreeMap<(String, usize, String), String>,
+}
+
+pub(crate) fn text_row_index_maybe_used(program: &Program) -> bool {
+    fn mentions(items: &[Item]) -> bool {
+        items.iter().any(|item| {
+            index_signature_span(item).is_some()
+                || matches!(item, Item::App(app) if mentions(&app.items))
+                || item_sections(item).iter().any(|section| {
+                    section.lines.iter().any(|line| {
+                        line.text.contains("text_row_index_") || line.text.contains("TextRowIndex")
+                    })
+                })
+        })
+    }
+    program.files.iter().any(|file| mentions(&file.items))
+}
+
+fn has_index_type(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .any(|token| token == "TextRowIndex")
+}
+
+pub(crate) fn row_index_declared_type(text: &str) -> bool {
+    let left = text.split_once('=').map_or(text, |(left, _)| left);
+    left.split_once(':')
+        .is_some_and(|(_, ty)| has_index_type(ty))
+}
+
+fn index_signature_span(item: &Item) -> Option<&Span> {
+    match item {
+        Item::Task(task) => task
+            .params
+            .iter()
+            .find(|param| has_index_type(&param.ty))
+            .map(|param| &param.type_syntax.span)
+            .or_else(|| {
+                task.result.as_deref().filter(|ty| has_index_type(ty))?;
+                task.result_syntax.as_ref().map(|ty| &ty.span)
+            }),
+        Item::Type(ty) => ty
+            .fields
+            .iter()
+            .find(|field| has_index_type(&field.ty))
+            .map(|field| &field.span),
+        Item::Store(store) if has_index_type(&store.ty) => Some(&store.span),
+        Item::Test(test) => test
+            .params
+            .iter()
+            .find(|param| has_index_type(&param.ty))
+            .map(|param| &param.type_syntax.span),
+        _ => None,
+    }
+}
+
+pub(crate) fn text_row_index_admission(
+    program: &Program,
+    shared: &IndexOwnershipContext<'_>,
+    types: &[crate::full_type_check::TextRowIndexType],
+    reachable: Option<&BTreeSet<String>>,
+    project_existing_moves: bool,
+) -> TextRowIndexAdmission {
+    let resolver = shared.resolver;
+    fn collect<'a>(items: &'a [Item], all: &mut Vec<&'a Item>) {
+        for item in items {
+            all.push(item);
+            if let Item::App(app) = item {
+                collect(&app.items, all);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for file in &program.files {
+        collect(&file.items, &mut items);
+    }
+    let types: BTreeMap<_, _> = types
+        .iter()
+        .map(|typed| (typed.node.as_str(), typed))
+        .collect();
+    let mut admission = TextRowIndexAdmission::default();
+    let mut opaque_bindings = BTreeSet::new();
+    let mut allowed_nodes = BTreeSet::new();
+    let mut refused_nodes = BTreeSet::new();
+    let mut reachable_sections = BTreeSet::new();
+    for item in items {
+        if reachable.is_some() && matches!(item, Item::Test(_)) {
+            continue;
+        }
+        let owner = match item {
+            Item::Task(task) => Some(resolver.task_definition_id(task)),
+            _ => None,
+        };
+        let semantic_owner = owner
+            .as_ref()
+            .and_then(|id| {
+                resolver
+                    .definitions
+                    .iter()
+                    .find(|definition| definition.id == *id)
+            })
+            .map(|definition| definition.semantic_identity.as_str());
+        if let (Some(reachable), Some(owner)) = (reachable, &owner)
+            && !reachable.contains(owner)
+        {
+            continue;
+        }
+        if let Some(span) = index_signature_span(item) {
+            admission.diagnostics.push(*index_refusal(
+                197,
+                span,
+                &resolve::semantic_item_identity_for(program, item),
+                "TextRowIndex is confined to a direct owned local in a task body",
+            ));
+        }
+        for section in item_sections(item) {
+            if section.name != "does" || (reachable.is_some() && owner.is_none()) {
+                continue;
+            }
+            let body = shared.body(section);
+            let local;
+            let parsed = if let Some(body) = body {
+                body.parsed
+            } else {
+                local = section
+                    .body_syntax
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &local
+            };
+            let calls: Vec<_> = resolve::text_row_index_calls(parsed).collect();
+            if !section.lines.iter().any(|line| {
+                line.text.contains("text_row_index_") || line.text.contains("TextRowIndex")
+            }) && calls.is_empty()
+            {
+                continue;
+            }
+            if owner.is_none() {
+                program
+                    .canonical_core_expectation(item, section)
+                    .expect("row index body must have parser authority")
+                    .validate()
+                    .expect(
+                        "canonical Core section authority invariant failed before construction",
+                    );
+            }
+            if let Some(owner) = semantic_owner {
+                reachable_sections.insert(owner);
+            }
+            let validated_statements = resolver.retained_body(section);
+            let ownership = std::cell::OnceCell::new();
+            for (index, op, name, call, args) in calls {
+                let node = call.node_id.as_str();
+                let span = &call.range.start;
+                // This occurrence belongs to the recognized call even if the
+                // call must refuse its index operand, shape, or type.
+                if op != resolve::TextRowIndexOp::New
+                    && let Some(root) = args.first().and_then(list_replace_place_root)
+                {
+                    allowed_nodes.insert(root.node_id.as_str().to_string());
+                }
+                let decision = (|| {
+                    let Some(owner) = &owner else {
+                        if let Some(typed) = types.get(node)
+                            && let Some(diagnostic) = &typed.diagnostic
+                        {
+                            return Err(Box::new(diagnostic.clone()));
+                        }
+                        return Err(index_refusal(
+                            197,
+                            span,
+                            node,
+                            "row index operations require a task body",
+                        ));
+                    };
+                    let unavailable = || {
+                        index_refusal(
+                            200,
+                            span,
+                            node,
+                            "checked row index admission facts are unavailable",
+                        )
+                    };
+                    let occurrence = resolver
+                        .call_occurrences
+                        .iter()
+                        .find(|occurrence| {
+                            Some(occurrence.owner_definition_id.as_str()) == semantic_owner
+                                && occurrence.canonical_call_node_id() == node
+                                && occurrence.exact_call_span == portable_span(span)
+                                && occurrence
+                                    .canonical_argument_node_ids()
+                                    .iter()
+                                    .map(String::as_str)
+                                    .eq(args.iter().map(|arg| arg.node_id.as_str()))
+                        })
+                        .ok_or_else(unavailable)?;
+                    if occurrence.target_definition_id != format!("builtin_{name}") {
+                        if resolver.references.iter().any(|reference| {
+                            reference.reference_kind == "callable_callee_ref"
+                                && reference.canonical_node_id.as_deref()
+                                    == Some(occurrence.canonical_callee_node_id())
+                                && reference.resolved_definition_semantic_identity.as_deref()
+                                    == Some(occurrence.target_definition_id.as_str())
+                        }) {
+                            return Ok(());
+                        }
+                        return Err(unavailable());
+                    }
+                    let typed = types.get(node);
+                    if let Some(diagnostic) = typed.and_then(|typed| typed.diagnostic.as_ref()) {
+                        return Err(Box::new(diagnostic.clone()));
+                    }
+                    let statement = &parsed[index];
+                    if statement.core_status == "unsupported_v0"
+                        || !matches!(
+                            statement.core_kind,
+                            "let_binding"
+                                | "mutable_binding"
+                                | "set_place"
+                                | "return"
+                                | "if_header"
+                                | "for_each_header"
+                        )
+                    {
+                        return Err(index_refusal(
+                            197,
+                            span,
+                            node,
+                            "row index operation requires a supported task expression",
+                        ));
+                    }
+                    typed.ok_or_else(unavailable)?;
+                    let body = body.ok_or_else(unavailable)?;
+                    let reuse_move = |binding: &ResolveDefinitionSummary, moved: &Span| {
+                        if !project_existing_moves {
+                            return None;
+                        }
+                        let statements = validated_statements?;
+                        let report = ownership.get_or_init(|| {
+                            let calls: Vec<_> = resolver
+                                .call_occurrences
+                                .iter()
+                                .filter(|call| {
+                                    Some(call.owner_definition_id.as_str()) == semantic_owner
+                                })
+                                .cloned()
+                                .collect();
+                            check_item_body(program, item, false, &calls, statements)
+                        });
+                        let finding = report.statements.get(index)?;
+                        let fact = finding.use_after_move.as_ref()?;
+                        if fact.moved_root == binding.name
+                            && fact.move_site == portable_span(moved)
+                            && fact.resolver_call.as_ref().is_some_and(|call| {
+                                call.resolver_occurrence_id() == occurrence.resolver_occurrence_id()
+                            })
+                        {
+                            finding.diagnostic_occurrence.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    let operation =
+                        body.check_index(index, op, call, args, &mut allowed_nodes, reuse_move)?;
+                    if let IndexOperation::New(binding) = &operation {
+                        opaque_bindings.insert(binding.definition.clone());
+                    }
+                    let span = &occurrence.exact_call_span;
+                    admission.register_bindings(&operation);
+                    admission.operations.insert(
+                        (owner.clone(), span.file.clone(), span.line, span.column),
+                        operation,
+                    );
+                    Ok(())
+                })();
+                if let Err(diagnostic) = decision {
+                    admission.diagnostics.push(*diagnostic);
+                }
+                if let CanonicalExpressionKind::Call { callee, .. } = &call.kind {
+                    allowed_nodes.insert(callee.node_id.as_str().to_string());
+                }
+            }
+            for (statement, line) in parsed.iter().zip(
+                section
+                    .lines
+                    .iter()
+                    .filter(|line| is_meaningful_line_text(&line.text)),
+            ) {
+                if let ParsedBodyStatementKind::Binding { value, .. } = &statement.kind
+                    && row_index_declared_type(&line.text)
+                    && !value.as_ref().is_some_and(|value| {
+                        matches!(&value.canonical.kind, CanonicalExpressionKind::Call { callee, .. }
+                            if matches!(&callee.kind, CanonicalExpressionKind::Identifier(name)
+                                if name == "text_row_index_new"))
+                    })
+                {
+                    admission.diagnostics.push(*index_refusal(
+                        197,
+                        &statement.span,
+                        statement.source_node_id.as_str(),
+                        "TextRowIndex requires a direct owned constructor initializer",
+                    ));
+                }
+            }
+        }
+    }
+    for reference in &resolver.references {
+        let Some(node) = &reference.canonical_node_id else {
+            continue;
+        };
+        if allowed_nodes.contains(node) {
+            continue;
+        }
+        let opaque = reference
+            .resolved_definition_id
+            .as_ref()
+            .is_some_and(|identity| opaque_bindings.contains(identity));
+        let builtin_value = reference.resolution_status == "builtin_reference_v0"
+            && resolve::TextRowIndexOp::from_name(&reference.name).is_some()
+            && reference.reference_kind != "callee_ref";
+        if (opaque || builtin_value)
+            && (reachable.is_none()
+                || index_reference_in_scope(resolver, &reference.scope_id, &reachable_sections))
+            && refused_nodes.insert(node)
+        {
+            admission.diagnostics.push(*index_refusal(
+                197,
+                &reference.source_span,
+                node,
+                "opaque row index values cannot be copied, stored, reassigned or passed as values",
+            ));
+        }
+    }
+    admission.diagnostics.sort_by_key(|occurrence| {
+        let span = occurrence
+            .diagnostic()
+            .span
+            .as_ref()
+            .expect("index refusals carry a span");
+        (
+            occurrence.diagnostic().code == DiagnosticCode::TEXT_ROW_INDEX_ADMISSION_REFUSED,
+            span.file.replace('\\', "/"),
+            span.line,
+            span.column,
+        )
+    });
+    admission
+}
+
+fn index_reference_in_scope<'a>(
+    resolver: &'a CallableResolverSummaries<'_>,
+    mut scope_id: &'a str,
+    reachable: &BTreeSet<&str>,
+) -> bool {
+    while let Some(scope) = resolver.scopes.iter().find(|scope| scope.id == scope_id) {
+        if reachable.contains(scope.owner_semantic_identity.as_str()) {
+            return true;
+        }
+        let Some(parent) = scope.parent_scope_id.as_deref() else {
+            break;
+        };
+        scope_id = parent;
+    }
+    false
+}
+
+pub(crate) fn task_has_index_signature(task: &Task) -> bool {
+    task.params.iter().any(|param| has_index_type(&param.ty))
+        || task.result.as_deref().is_some_and(has_index_type)
+}
+
+pub(crate) struct IndexOwnershipSource<'program> {
+    resolver: CallableResolverSummaries<'program>,
+    parsed: Vec<(&'program Section, Vec<ParsedBodyStatement>)>,
+    returned_views: BTreeMap<String, Option<usize>>,
+}
+
+pub(crate) struct IndexOwnershipContext<'a> {
+    resolver: &'a CallableResolverSummaries<'a>,
+    bodies: BTreeMap<usize, ListReplaceBody<'a>>,
+}
+
+impl IndexOwnershipSource<'_> {
+    pub(crate) fn prepare(&self) -> IndexOwnershipContext<'_> {
+        IndexOwnershipContext {
+            resolver: &self.resolver,
+            bodies: self
+                .parsed
+                .iter()
+                .filter_map(|(section, parsed)| {
+                    let statements = self.resolver.retained_body(section)?;
+                    Some((
+                        std::ptr::from_ref(*section) as usize,
+                        ListReplaceBody::new(
+                            parsed,
+                            statements,
+                            &self.resolver,
+                            &self.returned_views,
+                        ),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+impl IndexOwnershipContext<'_> {
+    fn body(&self, section: &Section) -> Option<&ListReplaceBody<'_>> {
+        self.bodies.get(&(std::ptr::from_ref(section) as usize))
+    }
+}
+
+pub(crate) fn text_row_index_source(program: &Program) -> Option<IndexOwnershipSource<'_>> {
+    if !text_row_index_maybe_used(program) {
+        return None;
+    }
+    fn collect<'a>(items: &'a [Item], sections: &mut Vec<&'a Section>) {
+        for item in items {
+            match item {
+                Item::App(app) => collect(&app.items, sections),
+                Item::Task(task) => {
+                    if let Some(section) = task.section("does")
+                        && section.lines.iter().any(|line| {
+                            line.text.contains("text_row_index_")
+                                || line.text.contains("TextRowIndex")
+                                || line.text.contains("list_replace")
+                        })
+                    {
+                        sections.push(section);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut sections = Vec::new();
+    for file in &program.files {
+        collect(&file.items, &mut sections);
+    }
+    let resolver = resolve::resolve_callable_summaries_retaining(program, &sections);
+    let returned_views = returned_view_parameters(program, &resolver);
+    let parsed = sections
+        .into_iter()
+        .map(|section| {
+            (
+                section,
+                section.body_syntax.iter().flatten().cloned().collect(),
+            )
+        })
+        .collect();
+    Some(IndexOwnershipSource {
+        resolver,
+        parsed,
+        returned_views,
+    })
+}
+
+impl TextRowIndexAdmission {
+    fn register_bindings(&mut self, operation: &IndexOperation) {
+        let mut register = |binding: &IndexBinding| {
+            self.bindings.insert(
+                (
+                    binding.span.file.clone(),
+                    binding.span.line,
+                    binding.name.clone(),
+                ),
+                binding.definition.clone(),
+            );
+        };
+        match operation {
+            IndexOperation::New(index) => register(index),
+            IndexOperation::Insert(index, key, position) => {
+                register(index);
+                for operand in [key, position] {
+                    if let IndexOperand::Binding(binding) = operand {
+                        register(binding);
+                    }
+                }
+            }
+            IndexOperation::Lookup(index, key, output) => {
+                register(index);
+                register(output);
+                if let IndexOperand::Binding(binding) = key {
+                    register(binding);
+                }
+            }
+        }
+    }
+}
+
+fn index_refusal(cause: u16, span: &Span, node: &str, message: &str) -> Box<DiagnosticOccurrence> {
+    Box::new(
+        DiagnosticOccurrence::registered_cause(
+            crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(cause),
+            Diagnostic::error(
+                DiagnosticCode::TEXT_ROW_INDEX_ADMISSION_REFUSED,
+                message,
+                Some(span.clone()),
+            ),
+            format!("text-row-index:{node}"),
+            vec![format!("index_use={node}")],
+        )
+        .expect("row index admission refusal must use a registered ownership cause"),
+    )
+}
+
+fn index_conflict(
+    span: &Span,
+    node: &str,
+    message: &str,
+    related: &Span,
+) -> Box<DiagnosticOccurrence> {
+    Box::new(
+        DiagnosticOccurrence::registered_cause(
+            crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(199),
+            Diagnostic::error(
+                DiagnosticCode::TEXT_ROW_INDEX_ADMISSION_REFUSED,
+                message,
+                Some(span.clone()),
+            )
+            .with_related_span("view or alias acquired here", related.clone()),
+            format!("text-row-index:{node}"),
+            vec![format!("index_use={node}")],
+        )
+        .expect("row index overlap refusal must use its registered cause"),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct ListReplaceAdmission {
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -146,7 +711,10 @@ struct ListReplaceSite {
     expired_borrows: Vec<Span>,
 }
 
-pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission {
+pub(crate) fn list_replace_admission(
+    program: &Program,
+    shared: Option<&IndexOwnershipContext<'_>>,
+) -> ListReplaceAdmission {
     fn collect<'a>(items: &'a [Item], bodies: &mut Vec<(&'a Item, &'a Section)>) {
         for item in items {
             if let Item::App(app) = item {
@@ -177,40 +745,29 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
         .filter(|(item, _)| matches!(item, Item::Task(_)))
         .map(|(_, section)| *section)
         .collect();
-    let resolver = resolve::resolve_callable_summaries_retaining(program, &task_sections);
-    let mut returned_views = BTreeMap::new();
-    fn collect_returned_views(
-        items: &[Item],
-        resolver: &CallableResolverSummaries<'_>,
-        views: &mut BTreeMap<String, Option<usize>>,
-    ) {
-        for item in items {
-            match item {
-                Item::App(app) => collect_returned_views(&app.items, resolver, views),
-                Item::Task(task) => {
-                    if let Some(dependency) = task
-                        .result
-                        .as_deref()
-                        .and_then(return_dependency::parse_return_dependency)
-                    {
-                        views.insert(
-                            resolver.task_definition_id(task),
-                            task.params
-                                .iter()
-                                .position(|param| param.name == dependency.source),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for file in &program.files {
-        collect_returned_views(&file.items, &resolver, &mut returned_views);
-    }
+    let local;
+    let resolver = if let Some(shared) = shared {
+        shared.resolver
+    } else {
+        local = resolve::resolve_callable_summaries_retaining(program, &task_sections);
+        &local
+    };
+    let returned_views = std::cell::OnceCell::new();
     for (item, section) in bodies {
-        let parsed: Vec<_> = section.body_syntax.iter().flatten().cloned().collect();
-        let calls: Vec<_> = resolve::list_replace_calls(&parsed).collect();
+        let cached = shared.and_then(|shared| shared.body(section));
+        let local;
+        let parsed = if let Some(body) = cached {
+            body.parsed
+        } else {
+            local = section
+                .body_syntax
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>();
+            &local
+        };
+        let calls: Vec<_> = resolve::list_replace_calls(parsed).collect();
         if calls.is_empty() {
             continue;
         }
@@ -240,7 +797,18 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
         let statements = resolver
             .retained_body(section)
             .expect("live list replacement task must have a validated resolver body");
-        let facts = ListReplaceBody::new(&parsed, statements, &resolver, &returned_views);
+        let local_facts;
+        let facts = if let Some(body) = cached {
+            body
+        } else {
+            local_facts = ListReplaceBody::new(
+                parsed,
+                statements,
+                resolver,
+                returned_views.get_or_init(|| returned_view_parameters(program, resolver)),
+            );
+            &local_facts
+        };
         admission.borrow_sources.extend(
             facts
                 .views
@@ -260,6 +828,43 @@ pub(crate) fn list_replace_admission(program: &Program) -> ListReplaceAdmission 
         }
     }
     admission
+}
+
+fn returned_view_parameters(
+    program: &Program,
+    resolver: &CallableResolverSummaries<'_>,
+) -> BTreeMap<String, Option<usize>> {
+    fn collect(
+        items: &[Item],
+        resolver: &CallableResolverSummaries<'_>,
+        views: &mut BTreeMap<String, Option<usize>>,
+    ) {
+        for item in items {
+            match item {
+                Item::App(app) => collect(&app.items, resolver, views),
+                Item::Task(task) => {
+                    if let Some(dependency) = task
+                        .result
+                        .as_deref()
+                        .and_then(return_dependency::parse_return_dependency)
+                    {
+                        views.insert(
+                            resolver.task_definition_id(task),
+                            task.params
+                                .iter()
+                                .position(|param| param.name == dependency.source),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut views = BTreeMap::new();
+    for file in &program.files {
+        collect(&file.items, resolver, &mut views);
+    }
+    views
 }
 
 fn list_replace_arity_error(call: &CanonicalExpression) -> Diagnostic {
@@ -291,6 +896,195 @@ struct ListReplaceBody<'a> {
 }
 
 impl<'a> ListReplaceBody<'a> {
+    fn check_index(
+        &self,
+        index: usize,
+        op: resolve::TextRowIndexOp,
+        call: &CanonicalExpression,
+        args: &'a [CanonicalExpression],
+        allowed_nodes: &mut BTreeSet<String>,
+        reuse_move: impl Fn(&ResolveDefinitionSummary, &Span) -> Option<DiagnosticOccurrence>,
+    ) -> Result<IndexOperation, Box<DiagnosticOccurrence>> {
+        use resolve::TextRowIndexOp;
+        let span = &call.range.start;
+        let node = call.node_id.as_str();
+        let refuse = |cause, message| index_refusal(cause, span, node, message);
+        let unavailable = || refuse(200, "checked row index admission facts are unavailable");
+        let local = |definition: &ResolveDefinitionSummary| {
+            (definition.state_kind == "mutable_local"
+                && definition.mutable
+                && definition.status == "defined_v0")
+                .then_some(())
+                .ok_or_else(|| {
+                    refuse(
+                        198,
+                        "operation requires an initialized, owned `change` local",
+                    )
+                })
+        };
+        if op == TextRowIndexOp::New {
+            let ParsedBodyStatementKind::Binding {
+                mutable: true,
+                name: Some(name),
+                value: Some(value),
+            } = &self.parsed[index].kind
+            else {
+                return Err(refuse(
+                    197,
+                    "construct a row index as a direct `change` initializer",
+                ));
+            };
+            if value.canonical.node_id != call.node_id {
+                return Err(refuse(
+                    197,
+                    "construct a row index as a complete `change` initializer",
+                ));
+            }
+            let definition = self
+                .resolver
+                .definitions
+                .iter()
+                .find(|definition| {
+                    definition.source_span == portable_span(&name.span)
+                        && definition.name == name.name
+                })
+                .ok_or_else(unavailable)?;
+            local(definition)?;
+            return Ok(IndexOperation::New(IndexBinding::from(definition)));
+        }
+        let [first, key, position] = args else {
+            return Err(unavailable());
+        };
+        let permitted = |argument: &'a CanonicalExpression, expected| {
+            if let CanonicalExpressionKind::Permission { permission, value } = &argument.kind
+                && *permission == expected
+                && matches!(&value.kind, CanonicalExpressionKind::Identifier(_))
+            {
+                return Ok(value.as_ref());
+            }
+            Err(refuse(
+                198,
+                "use a direct binding with the required row index operand permission",
+            ))
+        };
+        let first = permitted(
+            first,
+            if op == TextRowIndexOp::Insert {
+                ParamPermission::Change
+            } else {
+                ParamPermission::Borrow
+            },
+        )?;
+        let definition = |arg: &CanonicalExpression| {
+            let binding = resolve::list_replace_resolved_definition(self.resolver, arg)
+                .ok_or_else(unavailable)?;
+            if let Some(moved) = self.possible_move(binding, index) {
+                return Err(reuse_move(binding, moved).map(Box::new).unwrap_or_else(|| {
+                    refuse(198, "row index operand must be available at the call")
+                }));
+            }
+            if binding.state_kind == "writable_field_alias" {
+                return Err(index_conflict(
+                    &arg.range.start,
+                    node,
+                    "row index operand overlaps an alias",
+                    &binding.source_span,
+                ));
+            }
+            if let Some(view) = self
+                .views
+                .iter()
+                .find(|view| view.binding.semantic_identity == binding.semantic_identity)
+            {
+                return Err(index_conflict(
+                    &arg.range.start,
+                    node,
+                    "row index requires a value binding without a borrowed view",
+                    view.span,
+                ));
+            }
+            Ok(binding)
+        };
+        let index_binding = definition(first)?;
+        local(index_binding)?;
+        let initialized = |binding| {
+            self.binding_initializer(binding).ok_or_else(|| {
+                refuse(
+                    198,
+                    "use an initialized local for a row index write or borrow",
+                )
+            })
+        };
+        if !matches!(&initialized(index_binding)?.kind,
+            CanonicalExpressionKind::Call { callee, .. }
+                if matches!(&callee.kind, CanonicalExpressionKind::Identifier(name)
+                    if name == "text_row_index_new"))
+        {
+            return Err(refuse(
+                198,
+                "use the local that owns the row index constructor result",
+            ));
+        }
+        allowed_nodes.insert(first.node_id.as_str().to_string());
+        let read_operand = |arg: &CanonicalExpression| match &arg.kind {
+            CanonicalExpressionKind::Identifier(_) => {
+                definition(arg).map(|binding| IndexOperand::Binding(IndexBinding::from(binding)))
+            }
+            CanonicalExpressionKind::TextLiteral(value) => Ok(IndexOperand::Text(value.clone())),
+            CanonicalExpressionKind::UIntLiteral(value) => i64::try_from(*value)
+                .map(IndexOperand::UInt)
+                .map_err(|_| refuse(198, "row position exceeds the supported UInt range")),
+            CanonicalExpressionKind::IntLiteral(value) if *value >= 0 => {
+                Ok(IndexOperand::UInt(*value))
+            }
+            _ => Err(refuse(
+                198,
+                "read a direct checked binding or a literal at a row index call",
+            )),
+        };
+        let key = read_operand(key)?;
+        if op == TextRowIndexOp::Insert {
+            return Ok(IndexOperation::Insert(
+                IndexBinding::from(index_binding),
+                key,
+                read_operand(position)?,
+            ));
+        }
+        let output = definition(permitted(position, ParamPermission::Change)?)?;
+        local(output)?;
+        initialized(output)?;
+        if output.id == index_binding.id
+            || matches!(&key, IndexOperand::Binding(binding) if binding.definition == output.id)
+            || self.view_writes.iter().any(|&(source, target)| {
+                target.semantic_identity == output.semantic_identity
+                    && self.may_precede(source, index, output)
+            })
+        {
+            return Err(refuse(
+                199,
+                "row index output overlaps another operand or assigned view",
+            ));
+        }
+        if let Some(view) = self.views.iter().find(|view| {
+            view.root.is_some_and(|root| {
+                self.borrow_root(root).semantic_identity == output.semantic_identity
+            }) && view.span.line < span.line
+                && (view.aggregate || self.view_remains_live(view, index))
+        }) {
+            return Err(index_conflict(
+                span,
+                node,
+                "row index output overlaps a live view",
+                view.span,
+            ));
+        }
+        Ok(IndexOperation::Lookup(
+            IndexBinding::from(index_binding),
+            key,
+            IndexBinding::from(output),
+        ))
+    }
+
     fn new(
         parsed: &'a [ParsedBodyStatement],
         statements: &[BodyStatement],
@@ -2060,7 +2854,6 @@ fn check_item_with_resolver_calls(
     blocked: bool,
     resolver_calls: &[ResolveCallOccurrenceSummary],
 ) -> Option<OwnershipItem> {
-    let item_identity = crate::resolve::semantic_item_identity_for(program, item);
     let does = item_sections(item)
         .iter()
         .find(|section| section.name == "does")?;
@@ -2069,6 +2862,23 @@ fn check_item_with_resolver_calls(
             .canonical_core_expectation(item, does)
             .expect("live ownership item must have parser authority"),
     );
+    Some(check_item_body(
+        program,
+        item,
+        blocked,
+        resolver_calls,
+        &body.statements,
+    ))
+}
+
+fn check_item_body(
+    program: &Program,
+    item: &Item,
+    blocked: bool,
+    resolver_calls: &[ResolveCallOccurrenceSummary],
+    body: &[BodyStatement],
+) -> OwnershipItem {
+    let item_identity = crate::resolve::semantic_item_identity_for(program, item);
     let declarations = collect_declarations(item_sections(item));
     let mut existing_names = item_parameters(item)
         .into_iter()
@@ -2081,14 +2891,11 @@ fn check_item_with_resolver_calls(
             .chain(&declarations.changes)
             .map(|fact| fact.resource.clone()),
     );
-    let alias_analysis = writable_field_alias::analyze_item(
-        &body.statements,
-        matches!(item, Item::Task(_)),
-        &existing_names,
-    );
-    let ownership_facts = local_ownership_facts(item, &body.statements, &alias_analysis);
+    let alias_analysis =
+        writable_field_alias::analyze_item(body, matches!(item, Item::Task(_)), &existing_names);
+    let ownership_facts = local_ownership_facts(item, body, &alias_analysis);
     let mut statements = Vec::new();
-    for (index, statement) in body.statements.iter().enumerate() {
+    for (index, statement) in body.iter().enumerate() {
         let mut move_tracker = MoveTracker::default();
         statements.push(check_statement_ownership(
             item.name(),
@@ -2103,12 +2910,7 @@ fn check_item_with_resolver_calls(
     if !blocked {
         apply_path_diagnostics(
             &mut statements,
-            ownership_path_diagnostics(
-                item.name(),
-                &body.statements,
-                &ownership_facts,
-                resolver_calls,
-            ),
+            ownership_path_diagnostics(item.name(), body, &ownership_facts, resolver_calls),
         );
         apply_alias_diagnostics(
             &mut statements,
@@ -2121,20 +2923,14 @@ fn check_item_with_resolver_calls(
         statement.semantic_id = format!("{item_identity}:ownership-statement-{index}");
         seal_statement_occurrence(statement);
     }
-    let mut return_dependencies = return_dependency_facts(item, &ownership_facts, &body.statements);
+    let mut return_dependencies = return_dependency_facts(item, &ownership_facts, body);
     for (index, dependency) in return_dependencies.iter_mut().enumerate() {
         dependency.semantic_id = format!("{item_identity}:return-dependency-{index}");
         seal_return_dependency_occurrence(dependency);
     }
-    let boundary_checks = boundary_checks(
-        item,
-        &declarations,
-        &ownership_facts,
-        &body.statements,
-        &statements,
-    );
+    let boundary_checks = boundary_checks(item, &declarations, &ownership_facts, body, &statements);
     let status = item_status(&statements, &return_dependencies, &boundary_checks, blocked);
-    Some(OwnershipItem {
+    OwnershipItem {
         id: prefixed_id(
             "hum_ownership_item",
             &format!("{}_{}_{}", item.kind(), item.name(), item.span().line),
@@ -2148,7 +2944,7 @@ fn check_item_with_resolver_calls(
         statements,
         return_dependencies,
         boundary_checks,
-    })
+    }
 }
 
 fn check_statement_ownership(
@@ -5446,7 +6242,7 @@ type Example {
 }
 "#,
         );
-        let admission = super::list_replace_admission(&program);
+        let admission = super::list_replace_admission(&program, None);
         assert!(!admission.has_sites());
         let [arity, context] = admission.diagnostics.as_slice() else {
             panic!("expected one arity and one context refusal");

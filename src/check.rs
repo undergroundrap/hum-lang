@@ -69,6 +69,9 @@ fn check_item(parsed: &ParseOutput, item: &Item, diagnostics: &mut CheckCollecto
             }
         }
         Item::Type(type_def) => {
+            if type_def.name == crate::resolve::TEXT_ROW_INDEX_TYPE {
+                reject_reserved_index_name(diagnostics, "type", &type_def.name, &type_def.span);
+            }
             check_target_declarations("type", &type_def.name, &type_def.sections, diagnostics);
             if type_def.fields.is_empty() && type_def.section("keeps").is_none() {
                 emit(
@@ -117,6 +120,9 @@ fn check_item(parsed: &ParseOutput, item: &Item, diagnostics: &mut CheckCollecto
 
 fn check_task(parsed: &ParseOutput, item: &Item, task: &Task, diagnostics: &mut CheckCollector) {
     check_target_declarations("task", &task.name, &task.sections, diagnostics);
+    if crate::resolve::TEXT_ROW_INDEX_BUILTINS.contains(&task.name.as_str()) {
+        reject_reserved_index_name(diagnostics, "task", &task.name, &task.span);
+    }
 
     if task.name == "stdout_write" {
         emit(diagnostics, crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(103), "task_name",
@@ -904,6 +910,24 @@ fn check_security_contracts(task: &Task, diagnostics: &mut CheckCollector) {
             ),
         );
     }
+}
+
+fn reject_reserved_index_name(
+    diagnostics: &mut CheckCollector,
+    kind: &'static str,
+    name: &str,
+    span: &crate::diagnostic::Span,
+) {
+    emit(
+        diagnostics,
+        crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(196),
+        kind,
+        Diagnostic::error(
+            DiagnosticCode::RESERVED_TEXT_ROW_INDEX_NAME,
+            format!("rename {kind} `{name}`; that name is reserved for the TextRowIndex API"),
+            Some(span.clone()),
+        ),
+    );
 }
 
 fn emit(

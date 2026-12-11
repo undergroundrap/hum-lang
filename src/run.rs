@@ -296,6 +296,7 @@ enum Value {
     List(Vec<Value>),
     Variant(String),
     Path(ValidatedNativePath),
+    TextRowIndex(Rc<RefCell<std::collections::HashMap<String, i64>>>),
     Callable {
         target_definition_id: String,
     },
@@ -338,6 +339,26 @@ struct ExecLine {
     text: String,
     location: String,
     span: Span,
+}
+
+struct IndexTextOrigin<'a> {
+    slot: &'a std::cell::Cell<Option<(usize, usize)>>,
+    previous: Option<(usize, usize)>,
+}
+
+impl<'a> IndexTextOrigin<'a> {
+    fn enter(slot: &'a std::cell::Cell<Option<(usize, usize)>>, source: (usize, usize)) -> Self {
+        Self {
+            slot,
+            previous: slot.replace(Some(source)),
+        }
+    }
+}
+
+impl Drop for IndexTextOrigin<'_> {
+    fn drop(&mut self) {
+        self.slot.set(self.previous);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,6 +733,7 @@ pub(crate) fn run_program_with_occurrences_and_adapters(
         output_adapter,
         replay_adapter,
         false,
+        None,
     )
     .expect("standalone CLI admission is disabled")
 }
@@ -726,6 +748,7 @@ pub(crate) fn run_cli_program_with_adapters(
     output_adapter: &mut dyn OutputAdapter,
     replay_adapter: &mut dyn ReplayAdapter,
     check_standalone_addition: bool,
+    body_facts: Option<crate::full_type_check::BuiltinBodyFacts>,
 ) -> Result<RunReport, Vec<DiagnosticOccurrence>> {
     let mut file_adapter = HostFileReadAdapter;
     let mut locality_adapter = HostFileLocalityAdapter;
@@ -742,6 +765,7 @@ pub(crate) fn run_cli_program_with_adapters(
             file: &mut file_adapter,
         },
         check_standalone_addition,
+        body_facts,
     )
 }
 
@@ -794,6 +818,7 @@ pub(crate) fn run_command_capture_json(
         native_layout,
         native_feature,
         false,
+        None,
     )
     .expect("standalone CLI admission is disabled")
 }
@@ -810,6 +835,7 @@ pub(crate) fn run_cli_command_capture_json(
     native_layout: Option<&app_entry::CanonicalNativeLayout<'_>>,
     native_feature: Option<&native_program::NativeProgramFeature>,
     check_standalone_addition: bool,
+    body_facts: Option<crate::full_type_check::BuiltinBodyFacts>,
 ) -> Result<(ExitCode, Vec<u8>, RunReport), Vec<DiagnosticOccurrence>> {
     let mut captured = CapturedProgramOutput::default();
     if let (Some(layout), Some(feature)) = (native_layout, native_feature) {
@@ -881,6 +907,7 @@ pub(crate) fn run_cli_command_capture_json(
         &mut captured,
         &mut replay,
         check_standalone_addition,
+        body_facts,
     )?;
     // Mirrors main.rs `run_outcome_exit_code` so the ignored-here ExitCode
     // can never disagree with the human-mode renderer.
@@ -969,10 +996,12 @@ fn run_program_with_occurrences_and_file_adapters(
         grant_policy,
         adapters,
         false,
+        None,
     )
     .expect("standalone CLI admission is disabled")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_program_with_admission(
     program: &Program,
     diagnostic_occurrences: &DiagnosticOccurrenceSet,
@@ -981,27 +1010,48 @@ fn run_program_with_admission(
     grant_policy: &OperatorGrantPolicy,
     adapters: RunAdapters<'_>,
     check_standalone_addition: bool,
+    mut body_facts: Option<crate::full_type_check::BuiltinBodyFacts>,
 ) -> Result<RunReport, Vec<DiagnosticOccurrence>> {
     let mut replacement_sites = Vec::new();
-    let mut list_replace = ownership_check::list_replace_admission(program);
+    let index_source = ownership_check::text_row_index_source(program);
+    let index_context = index_source
+        .as_ref()
+        .map(ownership_check::IndexOwnershipSource::prepare);
+    let mut list_replace = ownership_check::list_replace_admission(program, index_context.as_ref());
     if list_replace.has_sites() || !list_replace.diagnostics.is_empty() {
         // Explicit entry normally skips full-type admission. This builtin
         // uses the same checked types before either interpreter entry runs.
-        let mut diagnostics = crate::resolve::check_stage_diagnostics(program, &[]);
-        if !diagnostics
-            .iter()
-            .any(|item| item.severity == crate::diagnostic::Severity::Error)
+        let mut diagnostics = if body_facts.is_some() {
+            Vec::new()
+        } else {
+            crate::resolve::check_stage_diagnostics(program, &[])
+        };
+        if body_facts.is_none()
+            && !diagnostics
+                .iter()
+                .any(|item| item.severity == crate::diagnostic::Severity::Error)
         {
             diagnostics.extend(type_check::check_stage_diagnostics(program, &diagnostics));
         }
-        if !diagnostics
+        if let Some(facts) = &mut body_facts {
+            replacement_sites = std::mem::take(&mut facts.list_replace_types);
+        } else if !diagnostics
             .iter()
             .any(|item| item.severity == crate::diagnostic::Severity::Error)
         {
-            match crate::full_type_check::check_stage_outcome(program, &diagnostics, false) {
+            match crate::full_type_check::check_stage_outcome_with_scope(
+                program,
+                &diagnostics,
+                false,
+                entry.is_some(),
+            ) {
                 Ok(outcome) => {
                     diagnostics.extend(outcome.diagnostics);
                     replacement_sites = outcome.list_replace_types;
+                    body_facts = Some(crate::full_type_check::BuiltinBodyFacts {
+                        list_replace_types: Vec::new(),
+                        text_row_index: outcome.text_row_index,
+                    });
                 }
                 Err(message) => {
                     return Ok(RunReport {
@@ -1065,6 +1115,9 @@ fn run_program_with_admission(
         diagnostic_occurrences: RefCell::new(diagnostic_occurrence_collector),
         list_replace: replacement_sites,
         list_replace_ownership: list_replace,
+        index_admission: RefCell::new(ownership_check::TextRowIndexAdmission::default()),
+        index_execution: std::cell::Cell::new(false),
+        index_text_origin: std::cell::Cell::new(None),
         active_iterations: RefCell::new(Vec::new()),
         active_app: RefCell::new(None),
         grant_policy,
@@ -1092,7 +1145,13 @@ fn run_program_with_admission(
         authority_events: RefCell::new(Vec::new()),
     };
     let mut app_failure = None;
-    let outcome = match interpreter.run(entry, raw_args, check_standalone_addition) {
+    let outcome = match interpreter.run(
+        entry,
+        raw_args,
+        check_standalone_addition,
+        body_facts,
+        index_context.as_ref(),
+    ) {
         Ok(InterpreterCompletion::StandaloneRejected(occurrences)) => return Err(occurrences),
         Ok(InterpreterCompletion::Executed(TaskResult::Returned(value), false)) => {
             match display_value(&value) {
@@ -1985,6 +2044,9 @@ fn classified_read_stderr_line(
 struct Interpreter<'program, 'output> {
     list_replace: Vec<ListReplaceType>,
     list_replace_ownership: ownership_check::ListReplaceAdmission,
+    index_admission: RefCell<ownership_check::TextRowIndexAdmission>,
+    index_execution: std::cell::Cell<bool>,
+    index_text_origin: std::cell::Cell<Option<(usize, usize)>>,
     program: &'program Program,
     callable_analysis: Arc<CallableAnalysis>,
     predicate_analysis: Arc<predicate::PredicateAnalysis>,
@@ -2034,6 +2096,8 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         entry: Option<&str>,
         raw_args: &[OsString],
         check_standalone_addition: bool,
+        body_facts: Option<crate::full_type_check::BuiltinBodyFacts>,
+        index_context: Option<&ownership_check::IndexOwnershipContext<'_>>,
     ) -> Result<InterpreterCompletion, String> {
         let (task, app_mode) = self.entry_task(entry)?;
         if self.emit_exact_occurrences(
@@ -2083,13 +2147,56 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 first_projection.code.title()
             ));
         }
-        let args = self.parse_args(task, raw_args, app_mode)?;
+        let mut args = None;
+        if !ownership_check::task_has_index_signature(task) {
+            args = Some(self.parse_args(task, raw_args, app_mode)?);
+        }
         if check_standalone_addition && entry.is_none() && !app_mode {
             let occurrences = type_check::task_text_addition_occurrences(self.program, task);
             if !occurrences.is_empty() {
                 return Ok(InterpreterCompletion::StandaloneRejected(occurrences));
             }
         }
+        if let Some(context) = index_context {
+            let facts = body_facts.unwrap_or_else(|| {
+                if entry.is_some() {
+                    crate::full_type_check::explicit_entry_index_types(
+                        self.program,
+                        &reachable_tasks,
+                    )
+                } else {
+                    crate::full_type_check::full_type_check_run_facts(self.program, &[]).1
+                }
+            });
+            let reachable = entry.map(|_| {
+                reachable_tasks
+                    .iter()
+                    .filter_map(|task| {
+                        self.callable_analysis
+                            .definition_id_for_task(task)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            });
+            let admission = ownership_check::text_row_index_admission(
+                self.program,
+                context,
+                &facts.text_row_index,
+                reachable.as_ref(),
+                false,
+            );
+            if !admission.diagnostics.is_empty() {
+                return Ok(InterpreterCompletion::StandaloneRejected(
+                    admission.diagnostics,
+                ));
+            }
+            self.index_execution.set(!admission.operations.is_empty());
+            self.index_admission.replace(admission);
+        }
+        let args = match args {
+            Some(args) => args,
+            None => self.parse_args(task, raw_args, app_mode)?,
+        };
         self.execute_task(task, args)
             .map(|result| InterpreterCompletion::Executed(result, app_mode))
     }
@@ -2425,7 +2532,14 @@ impl<'program, 'output> Interpreter<'program, 'output> {
     }
 
     fn finish_success(&self, task: &Task, value: Value, env: &Env) -> Result<TaskResult, String> {
-        let mut exit_env = env.clone();
+        let mut exit_env = if !self.index_execution.get() {
+            env.clone()
+        } else {
+            env.iter()
+                .filter(|(_, binding)| !matches!(binding.value, Value::TextRowIndex(_)))
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect()
+        };
         exit_env.insert(
             "result".to_string(),
             RuntimeBinding::local(value.clone(), false),
@@ -2671,6 +2785,13 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         while index < end {
             let line = &lines[index];
             let text = line.text.as_str();
+            let _origin =
+                (self.index_execution.get() && text.contains("text_row_index_")).then(|| {
+                    IndexTextOrigin::enter(
+                        &self.index_text_origin,
+                        (text.as_ptr() as usize, text.len()),
+                    )
+                });
 
             if text == "}" {
                 return Ok(Flow::Continue);
@@ -2721,7 +2842,9 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 let previous = env.get(name).cloned();
                 let mut result = Ok(Flow::Continue);
                 for value in values {
-                    env.insert(name.to_string(), RuntimeBinding::local(value, false));
+                    let mut binding = RuntimeBinding::local(value, false);
+                    self.certify_index_binding(&mut binding, name, &line.span);
+                    env.insert(name.to_string(), binding);
                     // Each evaluation owns only this iteration's declarations.
                     result = self.eval_block(lines, index + 1, close, env, task_name);
                     if !matches!(result, Ok(Flow::Continue)) {
@@ -2889,6 +3012,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
                 });
             }
         }
+        self.certify_index_binding(&mut binding, name, span);
         if let Some(displaced) = displaced {
             // Keep the binding displaced by the first executed declaration in this scope.
             displaced
@@ -3257,6 +3381,9 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             }
             if callee == "list_replace" {
                 return self.eval_list_replace(args, env, span, task_name);
+            }
+            if let Some(op) = crate::resolve::TextRowIndexOp::from_name(callee) {
+                return self.eval_text_row_index(op, text, args, env, span);
             }
             if callee == "old" {
                 let key = format!("old({})", args.trim());
@@ -4832,6 +4959,153 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         Ok(Evaluated::Value(Value::Unit))
     }
 
+    fn certify_index_binding(&self, binding: &mut RuntimeBinding, name: &str, span: &Span) {
+        if !self.index_execution.get() {
+            return;
+        }
+        let admission = self.index_admission.borrow();
+        if !admission.bindings.is_empty()
+            && let Some(definition) =
+                admission
+                    .bindings
+                    .get(&(span.file.replace('\\', "/"), span.line, name.to_string()))
+        {
+            binding.definition_id = Some(definition.clone());
+        }
+    }
+
+    fn eval_text_row_index(
+        &self,
+        op: crate::resolve::TextRowIndexOp,
+        text: &str,
+        args: &str,
+        env: &mut Env,
+        span: &Span,
+    ) -> Result<Evaluated, String> {
+        use crate::resolve::TextRowIndexOp;
+        use ownership_check::{IndexBinding, IndexOperand, IndexOperation};
+        let unavailable = || {
+            format!(
+                "{}: checked TextRowIndex occurrence or operand is unavailable",
+                location(span)
+            )
+        };
+        let (start, len) = self.index_text_origin.get().ok_or_else(unavailable)?;
+        let offset = (text.as_ptr() as usize)
+            .checked_sub(start)
+            .filter(|offset| offset.saturating_add(text.len()) <= len)
+            .ok_or_else(unavailable)?;
+        let tasks = self.active_task_definition_ids.borrow();
+        let owner = tasks.last().ok_or_else(unavailable)?;
+        let admission = self.index_admission.borrow();
+        let operation = admission
+            .operations
+            .get(&(
+                owner.clone(),
+                span.file.replace('\\', "/"),
+                span.line,
+                span.column + offset,
+            ))
+            .ok_or_else(unavailable)?;
+        let values = typed_failure::split_call_arguments(args);
+        if values.len() != op.parameter_types().len()
+            || typed_failure::has_stray_empty_argument(args)
+        {
+            return Err(unavailable());
+        }
+        let checked = |binding: &IndexBinding, source: &str, owned: bool| {
+            env.get(&binding.name)
+                .filter(|live| {
+                    source == binding.name
+                        && live.definition_id.as_ref() == Some(&binding.definition)
+                        && live.moved_at.is_none()
+                        && live.writable_alias_source.is_none()
+                        && live.view.is_none()
+                        && live.list_replace_borrow.is_none()
+                        && (!owned
+                            || (live.writable && live.permission == RuntimePermission::Local))
+                })
+                .ok_or_else(unavailable)
+        };
+        let key = match operation {
+            IndexOperation::Insert(_, key, _) | IndexOperation::Lookup(_, key, _) => {
+                Some(match key {
+                    IndexOperand::Text(value) => value.as_str(),
+                    IndexOperand::Binding(binding) => {
+                        let source = values.get(1).ok_or_else(unavailable)?;
+                        match &checked(binding, source, false)?.value {
+                            Value::Text(value) => value.as_str(),
+                            _ => return Err(unavailable()),
+                        }
+                    }
+                    IndexOperand::UInt(_) => return Err(unavailable()),
+                })
+            }
+            IndexOperation::New(_) => None,
+        };
+        let checked_index = |index, source: &str, permission: &str| {
+            let place = strip_keyword(source, permission).ok_or_else(unavailable)?;
+            match &checked(index, place, true)?.value {
+                Value::TextRowIndex(table) => Ok(table.as_ref()),
+                _ => Err(unavailable()),
+            }
+        };
+        let value = match (op, operation, values.as_slice()) {
+            (TextRowIndexOp::New, IndexOperation::New(_), []) => {
+                Value::TextRowIndex(Rc::new(RefCell::new(std::collections::HashMap::new())))
+            }
+            (
+                TextRowIndexOp::Insert,
+                IndexOperation::Insert(index, _, position),
+                [first, _, third],
+            ) => {
+                let table = checked_index(index, first, "change")?;
+                let key = key.ok_or_else(unavailable)?;
+                let row = match position {
+                    IndexOperand::UInt(row) => *row,
+                    IndexOperand::Binding(binding) => match checked(binding, third, false)?.value {
+                        Value::Int(row) => row,
+                        _ => return Err(unavailable()),
+                    },
+                    IndexOperand::Text(_) => return Err(unavailable()),
+                };
+                if row < 0 {
+                    return Err(unavailable());
+                }
+                let mut table = table.borrow_mut();
+                let inserted = !table.contains_key(key);
+                if inserted {
+                    table.insert(key.to_owned(), row);
+                }
+                Value::Bool(inserted)
+            }
+            (
+                TextRowIndexOp::Lookup,
+                IndexOperation::Lookup(index, _, output),
+                [first, _, third],
+            ) => {
+                let row = {
+                    let table = checked_index(index, first, "borrow")?;
+                    let key = key.ok_or_else(unavailable)?;
+                    let place = strip_keyword(third, "change").ok_or_else(unavailable)?;
+                    if !matches!(checked(output, place, true)?.value, Value::Int(row) if row >= 0) {
+                        return Err(unavailable());
+                    }
+                    table.borrow().get(key).copied()
+                };
+                if let Some(row) = row {
+                    if row < 0 {
+                        return Err(unavailable());
+                    }
+                    env.get_mut(&output.name).ok_or_else(unavailable)?.value = Value::Int(row);
+                }
+                Value::Bool(row.is_some())
+            }
+            _ => return Err(unavailable()),
+        };
+        Ok(Evaluated::Value(value))
+    }
+
     fn eval_list_replace(
         &self,
         args: &str,
@@ -5997,6 +6271,7 @@ fn display_value(value: &Value) -> Result<String, String> {
         Value::Text(value) => Ok(value.clone()),
         Value::Variant(value) => Ok(value.clone()),
         Value::Path(_) => Err("opaque Path values have no display surface".to_string()),
+        Value::TextRowIndex(_) => Err("TextRowIndex has no display surface".to_string()),
         Value::Callable { .. } => {
             Err("runtime callable handles have no display surface".to_string())
         }
@@ -6023,6 +6298,7 @@ fn display_value(value: &Value) -> Result<String, String> {
 
 fn value_kind(value: &Value) -> &'static str {
     match value {
+        Value::TextRowIndex(_) => "TextRowIndex",
         Value::Unit => "Unit",
         Value::Int(_) => "Int",
         Value::Bool(_) => "Bool",
@@ -7327,6 +7603,9 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
             program,
             list_replace: Vec::new(),
             list_replace_ownership: Default::default(),
+            index_admission: Default::default(),
+            index_execution: Default::default(),
+            index_text_origin: Default::default(),
             callable_analysis: crate::callable::analyze_program(program),
             predicate_analysis: crate::predicate::analyze_program(program),
             diagnostics: std::cell::RefCell::new(Vec::new()),
@@ -7360,6 +7639,196 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
     }
 
     #[test]
+    fn text_row_index_missing_facts_refuse_only_authenticated_index_uses() {
+        let index = "      change table = text_row_index_new()\n";
+        let source = r#"app proof {
+  starts with:
+    probe
+  task probe() -> Unit {
+    does:
+INDEX      return
+  }
+}
+"#;
+        for (name, replacement) in [("missing", index), ("companion", "")] {
+            let program = fixture_program("index_facts.hum", &source.replace("INDEX", replacement));
+            let source = crate::ownership_check::text_row_index_source(&program);
+            if let Some(source) = source {
+                let checked = crate::ownership_check::text_row_index_admission(
+                    &program,
+                    &source.prepare(),
+                    &[],
+                    None,
+                    true,
+                );
+                let [occurrence] = checked.diagnostics.as_slice() else {
+                    panic!("missing index fact must yield exactly one diagnostic");
+                };
+                assert_eq!(
+                    occurrence.cause_key(),
+                    crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(200)
+                );
+                assert_eq!(occurrence.diagnostic().span.as_ref().unwrap().line, 6);
+            } else {
+                assert_eq!(name, "companion");
+            }
+            let authority = runtime_occurrence_authority(&program).unwrap();
+            for entry in [None, Some("probe")] {
+                let mut output = RecordingOutput::default();
+                let mut replay = RecordingReplay::new(&[]);
+                let mut files = CountingFileRead::default();
+                let mut locality = CountingLocality::default();
+                let result = super::run_program_with_admission(
+                    &program,
+                    &authority,
+                    entry,
+                    &[],
+                    &OperatorGrantPolicy::default(),
+                    RunAdapters {
+                        output: &mut output,
+                        replay: &mut replay,
+                        file: &mut files,
+                        file_locality: &mut locality,
+                    },
+                    false,
+                    Some(Default::default()),
+                );
+                if name == "missing" {
+                    let diagnostics = result.unwrap_err();
+                    let [occurrence] = diagnostics.as_slice() else {
+                        panic!("exactly one pre-execution refusal: {diagnostics:?}");
+                    };
+                    assert_eq!(
+                        occurrence.cause_key(),
+                        crate::diagnostic_catalog::DiagnosticCauseKey::producer_owned(200)
+                    );
+                    assert_eq!(occurrence.diagnostic().span.as_ref().unwrap().line, 6);
+                } else {
+                    let result = result.unwrap();
+                    assert!(matches!(
+                        result.outcome,
+                        super::RunOutcome::AppSuccess | super::RunOutcome::Success(_)
+                    ));
+                    assert!(result.diagnostics.is_empty());
+                }
+                assert_eq!(output.calls, 0);
+                assert_eq!(files.calls, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn text_row_index_runtime_representation_guard_preserves_storage() {
+        use super::{Env, IndexTextOrigin, RuntimeBinding, Value};
+        use crate::ownership_check::{IndexOperand, IndexOperation};
+        use crate::resolve::TextRowIndexOp;
+        let program = fixture_program(
+            "index_guard.hum",
+            r#"task probe(position: UInt) -> Bool {
+  does:
+    change table = text_row_index_new()
+    let inserted = text_row_index_insert(change table, "x", position)
+    change output: UInt = 41
+    return text_row_index_lookup(borrow table, "x", change output)
+}
+"#,
+        );
+        let authority = runtime_occurrence_authority(&program).unwrap();
+        let source = crate::ownership_check::text_row_index_source(&program).unwrap();
+        let facts = crate::full_type_check::full_type_check_run_facts(&program, &[]).1;
+        let admission = crate::ownership_check::text_row_index_admission(
+            &program,
+            &source.prepare(),
+            &facts.text_row_index,
+            None,
+            true,
+        );
+        assert!(
+            admission.diagnostics.is_empty(),
+            "{:?}",
+            admission.diagnostics
+        );
+        let mut output_adapter = RecordingOutput::default();
+        let mut replay = RecordingReplay::new(&[]);
+        let mut files = CountingFileRead::default();
+        let mut locality = CountingLocality::default();
+        let policy = OperatorGrantPolicy::default();
+        let interpreter = test_interpreter(
+            &program,
+            &authority,
+            &policy,
+            RunAdapters {
+                output: &mut output_adapter,
+                replay: &mut replay,
+                file: &mut files,
+                file_locality: &mut locality,
+            },
+        )
+        .unwrap();
+        let table = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::from([
+            ("x".to_string(), 3),
+        ])));
+        let mut env = Env::new();
+        let mut insert = None;
+        let mut lookup = None;
+        for ((task, file, line, column), op) in &admission.operations {
+            match op {
+                IndexOperation::Insert(index, _, IndexOperand::Binding(position)) => {
+                    let mut index_slot =
+                        RuntimeBinding::mutable_local(Value::TextRowIndex(table.clone()), false);
+                    index_slot.definition_id = Some(index.definition.clone());
+                    env.insert(index.name.clone(), index_slot);
+                    let mut row_slot = RuntimeBinding::local(Value::Int(-5), false);
+                    row_slot.definition_id = Some(position.definition.clone());
+                    env.insert(position.name.clone(), row_slot);
+                    interpreter
+                        .active_task_definition_ids
+                        .borrow_mut()
+                        .push(task.clone());
+                    insert = Some(crate::diagnostic::Span::new(file, *line, *column));
+                }
+                IndexOperation::Lookup(_, _, output) => {
+                    let mut output_slot = RuntimeBinding::mutable_local(Value::Bool(false), false);
+                    output_slot.definition_id = Some(output.definition.clone());
+                    env.insert(output.name.clone(), output_slot);
+                    lookup = Some(crate::diagnostic::Span::new(file, *line, *column));
+                }
+                _ => {}
+            }
+        }
+        interpreter.index_admission.replace(admission);
+        for (op, expression, args, span) in [
+            (
+                TextRowIndexOp::Insert,
+                "text_row_index_insert(change table, \"x\", position)",
+                "change table, \"x\", position",
+                insert.unwrap(),
+            ),
+            (
+                TextRowIndexOp::Lookup,
+                "text_row_index_lookup(borrow table, \"x\", change output)",
+                "borrow table, \"x\", change output",
+                lookup.unwrap(),
+            ),
+        ] {
+            let _origin = IndexTextOrigin::enter(
+                &interpreter.index_text_origin,
+                (expression.as_ptr() as usize, expression.len()),
+            );
+            assert!(
+                interpreter
+                    .eval_text_row_index(op, expression, args, &mut env, &span)
+                    .is_err()
+            );
+            assert_eq!(
+                *table.borrow(),
+                std::collections::HashMap::from([("x".to_string(), 3)])
+            );
+            assert_eq!(env["output"].value, Value::Bool(false));
+        }
+    }
+
+    #[test]
     fn list_replace_checked_dispatch_preserves_storage_without_cloning() {
         use super::{CloneSentinel, Env, Evaluated, RuntimeBinding, Value};
         let program = fixture_program(
@@ -7375,7 +7844,7 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         let authority = runtime_occurrence_authority(&program).unwrap();
         let checked = crate::full_type_check::check_stage_outcome(&program, &[], false).unwrap();
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        let ownership = crate::ownership_check::list_replace_admission(&program);
+        let ownership = crate::ownership_check::list_replace_admission(&program, None);
         assert!(
             ownership.diagnostics.is_empty(),
             "{:?}",

@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::ast::{
-    CanonicalExpression, CanonicalExpressionKind, CanonicalStatementEventField,
-    CanonicalStatementEventValue, CanonicalStatementKindEvent, Item, Param, ParamPermission,
-    ParsedBinaryOperator, ParsedBodyStatement, ParsedBodyStatementKind, Program, Section, Task,
-    TypeSyntaxKind,
+    CanonicalExpression, CanonicalExpressionKind, CanonicalLexicalTokenEvent,
+    CanonicalStatementEventField, CanonicalStatementEventValue, CanonicalStatementKindEvent, Item,
+    Param, ParamPermission, ParsedBinaryOperator, ParsedBodyStatement, ParsedBodyStatementKind,
+    ParsedExpression, Program, Section, Task, TypeSyntaxKind,
 };
 use crate::core_body::{self, BodyStatement};
 use crate::diagnostic::{
@@ -28,19 +30,59 @@ pub(crate) fn contract_only_builtin_names() -> &'static [&'static str] {
     &["list_count"]
 }
 
+pub(crate) const TEXT_ROW_INDEX_TYPE: &str = "TextRowIndex";
+pub(crate) const TEXT_ROW_INDEX_BUILTINS: &[&str] = &[
+    "text_row_index_new",
+    "text_row_index_insert",
+    "text_row_index_lookup",
+];
+
 struct ResolveReport {
     files: usize,
     items: usize,
     source_errors: usize,
     source_warnings: usize,
+    resolution: Rc<ProgramResolution>,
+    retained_bodies: RetainedBodies,
+    diagnostic_occurrences: DiagnosticOccurrenceSet,
+}
+
+struct ProgramResolution {
     scopes: Vec<ResolveScope>,
     definitions: Vec<ResolveDefinition>,
     references: Vec<ResolveReference>,
     call_occurrences: Vec<ResolveCallOccurrenceSummary>,
     item_node_by_definition_id: BTreeMap<String, String>,
-    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
     diagnostics: Vec<ResolverDiagnostic>,
-    diagnostic_occurrences: DiagnosticOccurrenceSet,
+}
+
+type RetainedBodies = BTreeMap<usize, Option<Vec<BodyStatement>>>;
+
+struct ResolutionScope {
+    program_address: usize,
+    resolution: Option<Rc<ProgramResolution>>,
+}
+
+thread_local! {
+    static RESOLUTION_SCOPE: RefCell<Option<ResolutionScope>> = const { RefCell::new(None) };
+}
+
+/// Share source resolution while a caller holds the exact Program immutably.
+/// A structurally equal Program can carry different parser authority.
+pub(crate) fn with_program_resolution<R>(program: &Program, consume: impl FnOnce() -> R) -> R {
+    struct RestoreScope(Option<ResolutionScope>);
+
+    impl Drop for RestoreScope {
+        fn drop(&mut self) {
+            RESOLUTION_SCOPE.set(self.0.take());
+        }
+    }
+
+    let _restore = RestoreScope(RESOLUTION_SCOPE.replace(Some(ResolutionScope {
+        program_address: std::ptr::from_ref(program) as usize,
+        resolution: None,
+    })));
+    consume()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,9 +453,10 @@ struct ResolverContext<'program> {
     reference_serial: usize,
     callable_receiver_definition_ids: BTreeSet<String>,
     callable_parameter_definition_ids: BTreeSet<String>,
+    text_row_index_definition_ids: BTreeSet<String>,
     task_definition_ids_by_name: BTreeMap<String, Vec<String>>,
     item_node_by_definition_id: BTreeMap<String, String>,
-    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
+    retained_bodies: RetainedBodies,
 }
 
 pub fn resolve_has_errors(program: &Program, source_diagnostics: &[Diagnostic]) -> bool {
@@ -429,14 +472,15 @@ pub(crate) fn check_stage_diagnostics(
     source_diagnostics: &[Diagnostic],
 ) -> Vec<Diagnostic> {
     build_report(program, source_diagnostics)
+        .resolution
         .diagnostics
-        .into_iter()
+        .iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .map(|diagnostic| {
             Diagnostic::error(
                 diagnostic.code,
-                diagnostic.message,
-                Some(diagnostic.source_span),
+                diagnostic.message.clone(),
+                Some(diagnostic.source_span.clone()),
             )
             .with_help(diagnostic.help)
         })
@@ -459,9 +503,9 @@ fn readiness_summary(report: &ResolveReport) -> ResolveReadinessSummary {
         items: report.items,
         source_errors: report.source_errors,
         source_warnings: report.source_warnings,
-        scopes: report.scopes.len(),
-        definitions: report.definitions.len(),
-        references: report.references.len(),
+        scopes: report.resolution.scopes.len(),
+        definitions: report.resolution.definitions.len(),
+        references: report.resolution.references.len(),
         resolved_references: report.resolved_references(),
         unresolved_references: report.unresolved_references(),
         external_references: report.external_references(),
@@ -481,6 +525,7 @@ pub fn resolve_definition_summaries(
 
 fn definition_summaries(report: &ResolveReport) -> Vec<ResolveDefinitionSummary> {
     report
+        .resolution
         .definitions
         .iter()
         .map(|definition| ResolveDefinitionSummary {
@@ -507,6 +552,7 @@ pub fn resolve_scope_summaries(
 
 fn scope_summaries(report: &ResolveReport) -> Vec<ResolveScopeSummary> {
     report
+        .resolution
         .scopes
         .iter()
         .map(|scope| ResolveScopeSummary {
@@ -531,6 +577,7 @@ pub fn resolve_reference_summaries(
 
 fn reference_summaries(report: &ResolveReport) -> Vec<ResolveReferenceSummary> {
     report
+        .resolution
         .references
         .iter()
         .map(|reference| ResolveReferenceSummary {
@@ -574,9 +621,10 @@ pub(crate) struct CallableResolverSummaries<'program> {
     pub(crate) definitions: Vec<ResolveDefinitionSummary>,
     pub(crate) scopes: Vec<ResolveScopeSummary>,
     pub(crate) references: Vec<ResolveReferenceSummary>,
+    pub(crate) call_occurrences: Vec<ResolveCallOccurrenceSummary>,
     program: &'program Program,
     item_node_by_definition_id: BTreeMap<String, String>,
-    retained_bodies: BTreeMap<usize, Option<Vec<BodyStatement>>>,
+    retained_bodies: RetainedBodies,
 }
 
 impl CallableResolverSummaries<'_> {
@@ -607,8 +655,9 @@ pub(crate) fn resolve_callable_summaries_retaining<'program>(
         definitions: definition_summaries(&report),
         scopes: scope_summaries(&report),
         references: reference_summaries(&report),
+        call_occurrences: report.resolution.call_occurrences.clone(),
         program,
-        item_node_by_definition_id: report.item_node_by_definition_id,
+        item_node_by_definition_id: report.resolution.item_node_by_definition_id.clone(),
         retained_bodies: report.retained_bodies,
     }
 }
@@ -617,7 +666,10 @@ pub(crate) fn resolve_call_occurrence_summaries(
     program: &Program,
     source_diagnostics: &[Diagnostic],
 ) -> Vec<ResolveCallOccurrenceSummary> {
-    build_report(program, source_diagnostics).call_occurrences
+    build_report(program, source_diagnostics)
+        .resolution
+        .call_occurrences
+        .clone()
 }
 
 fn resolver_call_reference_identity(
@@ -812,7 +864,7 @@ pub(crate) fn semantic_task_definition_identity(program: &Program, target: &Task
 pub(crate) fn resolver_task_definition_id(program: &Program, target: &Task) -> String {
     let task_node = semantic_task_identity(program, target);
     let report = build_report(program, &[]);
-    definition_id_for_task_node(&task_node, &report.item_node_by_definition_id)
+    definition_id_for_task_node(&task_node, &report.resolution.item_node_by_definition_id)
 }
 
 fn definition_id_for_task_node(
@@ -833,10 +885,12 @@ fn semantic_definition_identities_by_item(program: &Program) -> BTreeMap<String,
 
 fn semantic_definition_identities_from_report(report: &ResolveReport) -> BTreeMap<String, String> {
     report
+        .resolution
         .item_node_by_definition_id
         .iter()
         .filter_map(|(definition_id, semantic_node)| {
             report
+                .resolution
                 .definitions
                 .iter()
                 .find(|definition| &definition.id == definition_id)
@@ -862,7 +916,7 @@ impl<'program> CapabilityTaskGraphResolution<'program> {
         Self {
             program,
             task_definitions: semantic_definition_identities_from_report(&report),
-            call_occurrences: report.call_occurrences,
+            call_occurrences: report.resolution.call_occurrences.clone(),
         }
     }
 
@@ -1017,9 +1071,9 @@ pub fn resolve_text(program: &Program, source_diagnostics: &[Diagnostic]) -> Str
         "summary: files={} items={} scopes={} definitions={} references={} resolved={} unresolved={} external={} duplicate_definitions={} mutable_place_errors={} resolver_errors={} source_errors={}\n",
         report.files,
         report.items,
-        report.scopes.len(),
-        report.definitions.len(),
-        report.references.len(),
+        report.resolution.scopes.len(),
+        report.resolution.definitions.len(),
+        report.resolution.references.len(),
         report.resolved_references(),
         report.unresolved_references(),
         report.external_references(),
@@ -1029,11 +1083,11 @@ pub fn resolve_text(program: &Program, source_diagnostics: &[Diagnostic]) -> Str
         report.source_errors
     ));
 
-    if report.diagnostics.is_empty() {
+    if report.resolution.diagnostics.is_empty() {
         out.push_str("diagnostics: none\n");
     } else {
         out.push_str("diagnostics:\n");
-        for diagnostic in &report.diagnostics {
+        for diagnostic in &report.resolution.diagnostics {
             out.push_str(&format!(
                 "  {}:{}:{}: {}[{}]: {}\n",
                 diagnostic.source_span.file,
@@ -1067,10 +1121,10 @@ pub fn resolve_json(program: &Program, source_diagnostics: &[Diagnostic]) -> Str
     push_string_field(&mut out, 2, "milestone", version::HUM_MILESTONE, true);
     push_string_field(&mut out, 2, "mode", RESOLVE_MODE, true);
     push_summary(&mut out, 2, &report, true);
-    push_scopes(&mut out, 2, &report.scopes, true);
-    push_definitions(&mut out, 2, &report.definitions, true);
-    push_references(&mut out, 2, &report.references, true);
-    push_diagnostics(&mut out, 2, &report.diagnostics, true);
+    push_scopes(&mut out, 2, &report.resolution.scopes, true);
+    push_definitions(&mut out, 2, &report.resolution.definitions, true);
+    push_references(&mut out, 2, &report.resolution.references, true);
+    push_diagnostics(&mut out, 2, &report.resolution.diagnostics, true);
     push_indent(&mut out, 2);
     push_json_string(&mut out, "predicate_place_facts");
     out.push_str(": ");
@@ -1104,28 +1158,7 @@ fn build_report_retaining(
     sections: &[&Section],
 ) -> ResolveReport {
     retain_legacy_call_projection_api_compatibility();
-    let mut context = ResolverContext::new(program);
-    context.retained_bodies = sections
-        .iter()
-        .map(|&section| (std::ptr::from_ref(section) as usize, None))
-        .collect();
-    let mut file_scopes = Vec::new();
-    for (file_index, file) in program.files.iter().enumerate() {
-        let file_scope = context.add_scope(ScopeInput {
-            parent_scope_id: None,
-            scope_kind: "file",
-            owner_kind: "file",
-            owner_name: &file.path,
-            span: file.items.first().map(|item| item.span()),
-            preferred_id: format!("file_{file_index}_{}", id_fragment(&file.path)),
-            semantic_origin: format!("semantic-file:{file_index}"),
-        });
-        context.collect_item_definitions(&file.items, &file_scope, file_index, &[]);
-        file_scopes.push(file_scope);
-    }
-    for (file_index, (file, file_scope)) in program.files.iter().zip(&file_scopes).enumerate() {
-        context.resolve_items(&file.items, file_scope, file_index, &[]);
-    }
+    let (resolution, retained_bodies) = resolution_for_report(program, sections);
 
     let source_errors = source_diagnostics
         .iter()
@@ -1134,7 +1167,7 @@ fn build_report_retaining(
     let source_warnings = source_diagnostics.len().saturating_sub(source_errors);
 
     let mut diagnostic_occurrences = source_occurrences.inherited();
-    for diagnostic in &context.diagnostics {
+    for diagnostic in &resolution.diagnostics {
         let mut route = vec![format!("resolver_reason={}", diagnostic.reason)];
         if let Some(reference_id) = &diagnostic.reference_id {
             route.push(format!("resolver_reference={reference_id}"));
@@ -1146,7 +1179,7 @@ fn build_report_retaining(
             .definition_id
             .as_ref()
             .and_then(|definition_id| {
-                context
+                resolution
                     .item_node_by_definition_id
                     .get(definition_id)
                     .cloned()
@@ -1182,15 +1215,83 @@ fn build_report_retaining(
         items: count_items(program),
         source_errors,
         source_warnings,
-        scopes: context.scopes,
-        definitions: context.definitions,
-        references: context.references,
-        call_occurrences: context.call_occurrences,
-        item_node_by_definition_id: context.item_node_by_definition_id,
-        retained_bodies: context.retained_bodies,
-        diagnostics: context.diagnostics,
+        resolution,
+        retained_bodies,
         diagnostic_occurrences,
     }
+}
+
+fn resolution_for_report(
+    program: &Program,
+    sections: &[&Section],
+) -> (Rc<ProgramResolution>, RetainedBodies) {
+    // Retained bodies come from an explicit request for exact Section instances.
+    if !sections.is_empty() {
+        return resolve_program(program, sections);
+    }
+    #[cfg(test)]
+    if TEN_B2_RESOLVER_BOUNDARY_CORRUPTION.with_borrow(Option::is_some) {
+        return resolve_program(program, sections);
+    }
+    let program_address = std::ptr::from_ref(program) as usize;
+    let cached = RESOLUTION_SCOPE.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .filter(|scope| scope.program_address == program_address)
+            .and_then(|scope| scope.resolution.clone())
+    });
+    if let Some(resolution) = cached {
+        return (resolution, RetainedBodies::new());
+    }
+
+    let (resolution, retained_bodies) = resolve_program(program, sections);
+    RESOLUTION_SCOPE.with_borrow_mut(|scope| {
+        if let Some(scope) = scope
+            && scope.program_address == program_address
+        {
+            scope.resolution = Some(Rc::clone(&resolution));
+        }
+    });
+    (resolution, retained_bodies)
+}
+
+fn resolve_program(
+    program: &Program,
+    sections: &[&Section],
+) -> (Rc<ProgramResolution>, RetainedBodies) {
+    let mut context = ResolverContext::new(program);
+    context.retained_bodies = sections
+        .iter()
+        .map(|&section| (std::ptr::from_ref(section) as usize, None))
+        .collect();
+    let mut file_scopes = Vec::new();
+    for (file_index, file) in program.files.iter().enumerate() {
+        let file_scope = context.add_scope(ScopeInput {
+            parent_scope_id: None,
+            scope_kind: "file",
+            owner_kind: "file",
+            owner_name: &file.path,
+            span: file.items.first().map(|item| item.span()),
+            preferred_id: format!("file_{file_index}_{}", id_fragment(&file.path)),
+            semantic_origin: format!("semantic-file:{file_index}"),
+        });
+        context.collect_item_definitions(&file.items, &file_scope, file_index, &[]);
+        file_scopes.push(file_scope);
+    }
+    for (file_index, (file, file_scope)) in program.files.iter().zip(&file_scopes).enumerate() {
+        context.resolve_items(&file.items, file_scope, file_index, &[]);
+    }
+    (
+        Rc::new(ProgramResolution {
+            scopes: context.scopes,
+            definitions: context.definitions,
+            references: context.references,
+            call_occurrences: context.call_occurrences,
+            item_node_by_definition_id: context.item_node_by_definition_id,
+            diagnostics: context.diagnostics,
+        }),
+        context.retained_bodies,
+    )
 }
 
 fn retain_legacy_call_projection_api_compatibility() {
@@ -1219,6 +1320,7 @@ impl<'program> ResolverContext<'program> {
             reference_serial: 0,
             callable_receiver_definition_ids: BTreeSet::new(),
             callable_parameter_definition_ids: BTreeSet::new(),
+            text_row_index_definition_ids: BTreeSet::new(),
             task_definition_ids_by_name: BTreeMap::new(),
             item_node_by_definition_id: BTreeMap::new(),
             retained_bodies: BTreeMap::new(),
@@ -1750,10 +1852,24 @@ impl<'program> ResolverContext<'program> {
                     true,
                 );
             }
-            CanonicalExpressionKind::Call {
-                callee: _,
-                arguments,
-            } => {
+            CanonicalExpressionKind::Call { callee, arguments } => {
+                let grouped = matches!(callee.kind, CanonicalExpressionKind::Group(_));
+                if (grouped && text_row_index_value_name(callee).is_some())
+                    || (value_name(callee)
+                        .is_some_and(|name| self.is_text_row_index_local(scope_id, name))
+                        && (grouped
+                            || value_name(callee).is_some_and(|name| {
+                                self.resolve_definition(scope_id, &name_key(name), "callee_ref")
+                                    .is_none()
+                            })))
+                {
+                    self.resolve_canonical_value_expression(
+                        scope_id,
+                        callee,
+                        &child_position(position, callee, 0),
+                        false,
+                    );
+                }
                 for (index, argument) in arguments.iter().enumerate() {
                     self.resolve_canonical_value_expression(
                         scope_id,
@@ -2053,7 +2169,7 @@ impl<'program> ResolverContext<'program> {
                         parsed_statement,
                         CanonicalStatementEventField::Binder,
                     ) {
-                        self.add_definition(
+                        let definition = self.add_definition(
                             &current_scope,
                             DefinitionInput {
                                 name,
@@ -2072,6 +2188,25 @@ impl<'program> ResolverContext<'program> {
                                 )),
                             },
                         );
+                        if let Some(definition) = definition
+                            && let ParsedBodyStatementKind::Binding {
+                                value: Some(value), ..
+                            } = &parsed_statement.kind
+                            && let CanonicalExpressionKind::Call { callee, .. } =
+                                &value.canonical.kind
+                            && matches!(&callee.kind, CanonicalExpressionKind::Identifier(name) if name == "text_row_index_new")
+                            && !self
+                                .resolve_definition(
+                                    &current_scope,
+                                    &name_key("text_row_index_new"),
+                                    "callee_ref",
+                                )
+                                .is_some_and(|callee| {
+                                    self.callable_parameter_definition_ids.contains(&callee.id)
+                                })
+                        {
+                            self.text_row_index_definition_ids.insert(definition);
+                        }
                     }
                 }
                 Some(CanonicalStatementKindEvent::ForEach) => {
@@ -2311,6 +2446,27 @@ impl<'program> ResolverContext<'program> {
             };
             self.resolve_canonical_value_expression(scope_id, expression, &position, false);
         }
+        for (expression, token) in unsupported_grouped_callees(statement) {
+            if self.is_text_row_index_local(scope_id, &token.spelling)
+                || (TextRowIndexOp::from_name(&token.spelling).is_some()
+                    && self
+                        .resolve_definition(scope_id, &name_key(&token.spelling), "name_ref")
+                        .is_none())
+            {
+                self.add_canonical_reference(
+                    scope_id,
+                    PendingReferenceInput {
+                        name: &token.spelling,
+                        reference_kind: "name_ref",
+                        mutable_required: false,
+                        external_if_unresolved: false,
+                        span: &token.range.start,
+                    },
+                    &expression.canonical,
+                    &canonical_root_position(statement, &expression.canonical, statement_index),
+                );
+            }
+        }
 
         match canonical_statement_kind(statement) {
             Some(CanonicalStatementKindEvent::Set) => {
@@ -2500,7 +2656,18 @@ impl<'program> ResolverContext<'program> {
         };
         let resolved = lexical_resolved.or(cross_file_resolved.clone());
         let builtin_name = input.name.trim();
+        let index_value = resolved.is_none()
+            && matches!(
+                input.reference_kind,
+                "name_ref" | "path_root_ref" | "callable_argument_ref"
+            )
+            && TextRowIndexOp::from_name(builtin_name).is_some();
+        let checked_callable = TextRowIndexOp::from_name(builtin_name).is_some()
+            && resolved
+                .as_ref()
+                .is_some_and(|(id, _, _)| self.callable_parameter_definition_ids.contains(id));
         let builtin_callee = input.reference_kind == "callee_ref"
+            && !checked_callable
             && matches!(
                 builtin_name,
                 "stdout_write"
@@ -2514,6 +2681,9 @@ impl<'program> ResolverContext<'program> {
                     | "list_replace"
                     | "list_len"
                     | "list_count"
+                    | "text_row_index_new"
+                    | "text_row_index_insert"
+                    | "text_row_index_lookup"
             );
         let app_local_callee = input.reference_kind == "callee_ref"
             && self.scope_is_within_app_boundary(scope_id)
@@ -2526,7 +2696,7 @@ impl<'program> ResolverContext<'program> {
         );
         self.reference_serial += 1;
 
-        let (resolution_status, resolved_definition_id, reason) = if builtin_callee {
+        let (resolution_status, resolved_definition_id, reason) = if builtin_callee || index_value {
             (
                 "builtin_reference_v0",
                 None,
@@ -2543,6 +2713,9 @@ impl<'program> ResolverContext<'program> {
                     "list_replace" => "owned_list_replace_builtin_v0",
                     "list_len" => "session_z_list_builtin_v0",
                     "list_count" => "session_z_list_builtin_v0",
+                    "text_row_index_new" | "text_row_index_insert" | "text_row_index_lookup" => {
+                        "text_row_index_builtin_v0"
+                    }
                     _ => unreachable!("pinned builtin"),
                 }),
             )
@@ -2689,6 +2862,15 @@ impl<'program> ResolverContext<'program> {
         None
     }
 
+    fn is_text_row_index_local(&self, scope_id: &str, name: &str) -> bool {
+        !self.text_row_index_definition_ids.is_empty()
+            && self
+                .resolve_definition(scope_id, &name_key(name), "name_ref")
+                .is_some_and(|definition| {
+                    self.text_row_index_definition_ids.contains(&definition.id)
+                })
+    }
+
     fn is_app_scope(&self, scope_id: &str) -> bool {
         self.scopes
             .iter()
@@ -2823,53 +3005,62 @@ impl ResolveReport {
     }
 
     fn error_count(&self) -> usize {
-        self.diagnostics
+        self.resolution
+            .diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.severity == Severity::Error)
             .count()
     }
 
     fn warning_count(&self) -> usize {
-        self.diagnostics.len().saturating_sub(self.error_count())
+        self.resolution
+            .diagnostics
+            .len()
+            .saturating_sub(self.error_count())
     }
 
     fn resolved_references(&self) -> usize {
-        self.references
+        self.resolution
+            .references
             .iter()
             .filter(|reference| reference.resolution_status == "resolved_v0")
             .count()
     }
 
     fn unresolved_references(&self) -> usize {
-        self.references
+        self.resolution
+            .references
             .iter()
             .filter(|reference| reference.resolution_status == "unresolved_v0")
             .count()
     }
 
     fn external_references(&self) -> usize {
-        self.references
+        self.resolution
+            .references
             .iter()
             .filter(|reference| reference.resolution_status == "external_reference_v0")
             .count()
     }
 
     fn duplicate_definitions(&self) -> usize {
-        self.definitions
+        self.resolution
+            .definitions
             .iter()
             .filter(|definition| definition.status == "duplicate_definition_v0")
             .count()
     }
 
     fn mutable_place_errors(&self) -> usize {
-        self.references
+        self.resolution
+            .references
             .iter()
             .filter(|reference| reference.resolution_status == "resolved_immutable_place_v0")
             .count()
     }
 }
 
-fn parsed_statement_roots(statement: &ParsedBodyStatement) -> Vec<&CanonicalExpression> {
+pub(crate) fn parsed_statement_roots(statement: &ParsedBodyStatement) -> Vec<&CanonicalExpression> {
     if !statement.canonical_extra_occurrences.is_empty() {
         return statement
             .canonical_extra_occurrences
@@ -2915,6 +3106,113 @@ pub(crate) fn list_replace_calls(
         matches!(&call.callee.kind, CanonicalExpressionKind::Identifier(name) if name == "list_replace")
             .then_some((call.position.statement_index, call.expression, call.arguments))
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextRowIndexOp {
+    New,
+    Insert,
+    Lookup,
+}
+
+pub(crate) fn text_row_index_value_name(expression: &CanonicalExpression) -> Option<&str> {
+    value_name(expression).filter(|name| TextRowIndexOp::from_name(name).is_some())
+}
+
+fn value_name(expression: &CanonicalExpression) -> Option<&str> {
+    match &expression.kind {
+        CanonicalExpressionKind::Group(inner) => value_name(inner),
+        CanonicalExpressionKind::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn unsupported_grouped_callees(
+    statement: &ParsedBodyStatement,
+) -> impl Iterator<Item = (&ParsedExpression, &CanonicalLexicalTokenEvent)> {
+    let expressions = if !statement.canonical_extra_occurrences.is_empty() {
+        statement.canonical_extra_occurrences.as_slice()
+    } else {
+        match &statement.kind {
+            ParsedBodyStatementKind::Return(value) => std::slice::from_ref(value),
+            ParsedBodyStatementKind::Binding { value, .. } => value.as_slice(),
+            ParsedBodyStatementKind::Other { expressions } => expressions,
+        }
+    };
+    expressions.iter().filter_map(|expression| {
+        if expression.canonical.kind != CanonicalExpressionKind::Unsupported {
+            return None;
+        }
+        // The parser retains the authenticated tokens even when a grouped
+        // callee has no supported expression node. Recognize this reserved
+        // name at its token without admitting grouped-call syntax.
+        let tokens = &expression.canonical_tokens;
+        let groups = tokens
+            .iter()
+            .take_while(|token| token.spelling == "(")
+            .count();
+        let name = tokens.get(groups)?;
+        if groups == 0 || !crate::element_place::is_value_ident(&name.spelling) {
+            return None;
+        }
+        let closes = tokens.get(groups + 1..2 * groups + 1)?;
+        let next = tokens.get(2 * groups + 1)?;
+        (closes.iter().all(|token| token.spelling == ")") && next.spelling == "(")
+            .then_some((expression, name))
+    })
+}
+
+impl TextRowIndexOp {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "text_row_index_new" => Some(Self::New),
+            "text_row_index_insert" => Some(Self::Insert),
+            "text_row_index_lookup" => Some(Self::Lookup),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parameter_types(self) -> &'static [&'static str] {
+        match self {
+            Self::New => &[],
+            Self::Insert | Self::Lookup => &["TextRowIndex", "Text", "UInt"],
+        }
+    }
+
+    pub(crate) fn return_type(self) -> &'static str {
+        match self {
+            Self::New => "TextRowIndex",
+            Self::Insert | Self::Lookup => "Bool",
+        }
+    }
+}
+
+pub(crate) fn text_row_index_calls(
+    statements: &[ParsedBodyStatement],
+) -> impl Iterator<
+    Item = (
+        usize,
+        TextRowIndexOp,
+        &str,
+        &CanonicalExpression,
+        &[CanonicalExpression],
+    ),
+> {
+    canonical_call_nodes(statements)
+        .into_iter()
+        .filter_map(|call| {
+            let CanonicalExpressionKind::Identifier(name) = &call.callee.kind else {
+                return None;
+            };
+            let op = TextRowIndexOp::from_name(name)?;
+            Some((
+                call.position.statement_index,
+                op,
+                name.as_str(),
+                call.expression,
+                call.arguments,
+            ))
+        })
 }
 
 pub(crate) fn list_replace_consumed_places(
@@ -3490,15 +3788,27 @@ fn push_summary(out: &mut String, indent: usize, report: &ResolveReport, comma: 
         report.source_warnings,
         true,
     );
-    push_usize_field(out, indent + 2, "scopes", report.scopes.len(), true);
+    push_usize_field(
+        out,
+        indent + 2,
+        "scopes",
+        report.resolution.scopes.len(),
+        true,
+    );
     push_usize_field(
         out,
         indent + 2,
         "definitions",
-        report.definitions.len(),
+        report.resolution.definitions.len(),
         true,
     );
-    push_usize_field(out, indent + 2, "references", report.references.len(), true);
+    push_usize_field(
+        out,
+        indent + 2,
+        "references",
+        report.resolution.references.len(),
+        true,
+    );
     push_usize_field(
         out,
         indent + 2,
@@ -3914,15 +4224,55 @@ fn push_comma_newline(out: &mut String, comma: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use crate::ast::{Item, Program};
     use crate::parser::parse_source;
 
     use super::{
-        TenB2ResolverBoundaryCorruption, check_stage_diagnostics,
-        diagnostic_occurrence_set_from_source, parser_precedence_relationships,
-        resolve_call_occurrence_summaries, resolve_json, resolve_text,
-        with_ten_b2_resolver_boundary_corruption,
+        DiagnosticOccurrenceSet, Rc, TenB2ResolverBoundaryCorruption, build_report,
+        build_report_retaining, check_stage_diagnostics, diagnostic_occurrence_set_from_source,
+        parser_precedence_relationships, resolve_call_occurrence_summaries, resolve_json,
+        resolve_text, with_program_resolution, with_ten_b2_resolver_boundary_corruption,
     };
+
+    #[test]
+    fn shared_resolution_requires_the_live_program_and_rechecks_retained_bodies() {
+        let parsed = parse_source(
+            "resolver-share.hum",
+            "task answer -> UInt {\n  does:\n    return 42\n}\n",
+        );
+        let program = Program {
+            files: vec![parsed.file],
+        };
+        let mut corrupt = program.clone();
+        corrupt.files[0].remove_canonical_core_file_witness();
+        assert_eq!(program, corrupt);
+
+        let Item::Task(task) = &program.files[0].items[0] else {
+            panic!("answer task")
+        };
+        let does = task.section("does").expect("does section");
+        let shared = with_program_resolution(&program, || {
+            let first = build_report(&program, &[]);
+            let second = build_report(&program, &[]);
+            assert!(Rc::ptr_eq(&first.resolution, &second.resolution));
+
+            let retained =
+                build_report_retaining(&program, &[], &DiagnosticOccurrenceSet::default(), &[does]);
+            assert!(!Rc::ptr_eq(&first.resolution, &retained.resolution));
+            assert!(retained.retained_bodies.values().all(Option::is_some));
+            assert_eq!(retained.retained_bodies.len(), 1);
+
+            let rejected = catch_unwind(AssertUnwindSafe(|| build_report(&corrupt, &[])));
+            assert!(rejected.is_err(), "an equal Program lacks the live seal");
+            first.resolution
+        });
+        assert!(!Rc::ptr_eq(
+            &shared,
+            &build_report(&program, &[]).resolution
+        ));
+    }
 
     fn ten_b2_resolver_boundary_observation(program: &Program) -> Vec<String> {
         fn semantic_origin(identity: &str) -> &str {
@@ -3997,19 +4347,22 @@ task caller(value: UInt) -> UInt {
         ]
         .map(expected_observation)
         .to_vec();
-        for _ in 0..2 {
-            assert_eq!(
-                ten_b2_resolver_boundary_observation(&program),
-                expected_clean
-            );
-            let corrupted = with_ten_b2_resolver_boundary_corruption(
-                TenB2ResolverBoundaryCorruption {
+        for warm in [false, true] {
+            with_program_resolution(&program, || {
+                let observe = || ten_b2_resolver_boundary_observation(&program);
+                if warm {
+                    assert_eq!(observe(), expected_clean);
+                }
+                let corruption = TenB2ResolverBoundaryCorruption {
                     call_node_id: "parser-body:resolver-item:file-0:path-1:statement-0:expression-0:binary-left:binary-left".to_string(),
                     replacement_child_path: vec![9],
-                },
-                || ten_b2_resolver_boundary_observation(&program),
-            );
-            assert_eq!(corrupted, expected_corrupted);
+                };
+                assert_eq!(
+                    with_ten_b2_resolver_boundary_corruption(corruption, observe),
+                    expected_corrupted
+                );
+                assert_eq!(observe(), expected_clean);
+            });
         }
     }
 
