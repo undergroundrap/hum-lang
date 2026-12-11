@@ -2,7 +2,7 @@
 
 Date: 2026-12-10
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #126.
 Owner: BDFL (Ocean).
 
 ## Evidence and predecessor
@@ -181,6 +181,50 @@ system Windows PowerShell 5.1 child. The existing `Restricted` policy blocked
 
 ## Current authorization gate
 
-Ocean approved preparing and independently reviewing the record-only WO40 rotation and recording the exact diagnostic allocations and future implementation scope.
-Commit and publication require separate approval. Item A remains pending separate approval. This record authorizes no compiler, application, validation-tool, or Truth Harness work.
+Item A shipped in Hum PR #126 at reviewed head
+`4d93546e738fb31a1b199e3ed09a51bdebd4dacc` on base `50f56b5fefc0a97dd7ba1819fb54568a01f9fd33`.
+Merge commit `a6fd5aefc28a36bb965dbc356d5d710f19ab1f6c` matches the reviewed tree
+`610b4bbb663dff844600e95fcf99588114529718`. The reviewed fourteen-file diff has SHA-256
+`3c3f2bd0400c753d0ae648fe3ad07527525757db73f83f3ec9df7f22ed6fbab7`.
+
+PR Full `48732409637/1` passed on the exact tested integration
+`b32fae198a9ff02eeb1b9cbf1da24186efb973ae` and that tree. Windows main
+(job `149804767654`) and Ubuntu main (job `149804767399`) passed.
+The unchanged Session AQ audit passed in the Windows compiler corpus
+(job `149804767149`) and Ubuntu compiler corpus (job `149804767104`).
+The Windows mutation job `149804767121` passed. GitHub App `15368`
+published the passing `Hum required validation` check `149819735768`.
+
+The same Windows Full main job emitted all three lines during `Run Hum preflight`.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The saved timestamped lines have SHA-256
+`6eee5ed7ec1f65162029bb7551060603a88faa005cd5171e589b7cf8b890dfaa`.
+
+Post-merge Full `48741473626/1` passed on the merge commit on
+Windows (job `149834516945`) and Ubuntu (job `149834517486`).
+Laptop Full remained **BLOCKED** under PR #125.
+
+The exact repaired native Windows release executable has SHA-256
+`31e85e6975839c2375be3ed6cdc7cef04f54a2b65cb6effa8af41ec0c8e9e1de`. The verified paired laptop
+timing receipt `benchmark-verified.json` has SHA-256
+`f4ea6dd98e208aa695550c4b3104792dea2db23ffdbfa64396d757f8e02b7c33`.
+All twelve gates passed across both batches and run orders. All 78 invocations
+passed the output and exit checks, with 36 measured pairs and zero discards.
+The table gives median paired changes in elapsed time.
+
+| Comparison | Batch 1 baseline first | Batch 1 repair first | Batch 2 baseline first | Batch 2 repair first |
+| --- | ---: | ---: | ---: | ---: |
+| Indexed planner, four targets | -25.35% | -18.13% | -22.00% | -20.84% |
+| Indexed planner, 1,000 targets | -60.94% | -60.47% | -63.89% | -64.43% |
+| Original scan planner on both builds, four targets | -38.21% | -35.14% | -37.49% | -36.22% |
+
+The original scan planner remains the default.
+
+Item A is complete. WO40 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
