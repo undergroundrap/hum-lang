@@ -3,7 +3,8 @@ param(
   [string] $EvidenceTier = 'Fast',
   [string] $PhaseDiagnostics = '',
   [switch] $SessionAqMainSourceOnly,
-  [string] $RepoRoot
+  [string] $RepoRoot,
+  [switch] $F4CoreSourceOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,242 @@ function Assert-HumSessionAqMainSource {
     if ($ApMainProductionSource.Contains($ForbiddenMainCollector)) { throw "Session AP top-level main boundary contains unauthorized occurrence collection/validation: $ForbiddenMainCollector" }
   }
   if (-not $ApMainProductionSource.Contains('profile_check::diagnostic_transport_from_source') -or -not $ApMainProductionSource.Contains('graph::validate_diagnostic_occurrence_projection') -or -not $ApMainProductionSource.Contains('runtime_diagnostic_occurrences')) { throw 'Session AQ main must retain graph validation and add only the canonical runtime occurrence transport over load_program authority' }
+}
+
+function Get-HumRepoRustSources {
+  # Every .rs file compiled anywhere in the repository: the hum binary (src/),
+  # the workspace crates (crates/), and the experiments (experiments/) that CI
+  # still compiles and tests (e.g. the effect bake-off harness). Production
+  # audits must not silently miss code that moved out of src/. Excludes build
+  # output (target/) and .git by enumerating only the known source roots.
+  $Sources = @()
+  foreach ($Top in @('src', 'crates', 'experiments')) {
+    $Dir = Join-Path $RepoRoot $Top
+    if (-not (Test-Path -LiteralPath $Dir)) { continue }
+    foreach ($File in @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter '*.rs' -File)) {
+      $RepoRel = $File.FullName.Substring($RepoRoot.Length + 1).Replace([IO.Path]::DirectorySeparatorChar, '/')
+      $Sources += [pscustomobject]@{ FullName = $File.FullName; RepoRelativePath = $RepoRel }
+    }
+  }
+  return @($Sources | Sort-Object RepoRelativePath)
+}
+
+function Get-AqRustProductionSource([string]$Path) {
+  $Source = [System.IO.File]::ReadAllText((Resolve-Path $Path))
+  $Mask = $Source.ToCharArray()
+  $Index = 0
+  while ($Index -lt $Source.Length) {
+    $Start = $Index
+    if ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '/') {
+      $Index += 2
+      while ($Index -lt $Source.Length -and $Source[$Index] -notin @("`r", "`n")) { $Index++ }
+    } elseif ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '*') {
+      $CommentDepth = 1
+      $Index += 2
+      while ($Index -lt $Source.Length -and $CommentDepth -gt 0) {
+        if ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '*') { $CommentDepth++; $Index += 2 }
+        elseif ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '*' -and $Source[$Index + 1] -eq '/') { $CommentDepth--; $Index += 2 }
+        else { $Index++ }
+      }
+    } else {
+      $RawCursor = $Index
+      if ($RawCursor + 1 -lt $Source.Length -and $Source[$RawCursor] -in @('b', 'c') -and $Source[$RawCursor + 1] -eq 'r') { $RawCursor++ }
+      if ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq 'r') {
+        $RawCursor++
+        $HashStart = $RawCursor
+        while ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq '#') { $RawCursor++ }
+        if ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq '"') {
+          $RawDelimiter = '"' + ('#' * ($RawCursor - $HashStart))
+          $RawEnd = $Source.IndexOf($RawDelimiter, $RawCursor + 1, [System.StringComparison]::Ordinal)
+          $Index = if ($RawEnd -lt 0) { $Source.Length } else { $RawEnd + $RawDelimiter.Length }
+        }
+      }
+      if ($Index -eq $Start -and $Source[$Index] -eq '"') {
+        $Index++
+        while ($Index -lt $Source.Length) {
+          if ($Source[$Index] -eq [char]92) { $Index = [Math]::Min($Index + 2, $Source.Length); continue }
+          $ClosingQuote = $Source[$Index] -eq '"'
+          $Index++
+          if ($ClosingQuote) { break }
+        }
+      } elseif ($Index -eq $Start -and $Source[$Index] -eq "'") {
+        $CharCursor = $Index + 1
+        while ($CharCursor -lt $Source.Length -and $Source[$CharCursor] -notin @("'", "`r", "`n")) {
+          if ($Source[$CharCursor] -eq [char]92) { $CharCursor = [Math]::Min($CharCursor + 2, $Source.Length) } else { $CharCursor++ }
+        }
+        if ($CharCursor -lt $Source.Length -and $Source[$CharCursor] -eq "'") { $Index = $CharCursor + 1 }
+      }
+      if ($Index -eq $Start) { $Index++; continue }
+    }
+    for ($MaskIndex = $Start; $MaskIndex -lt $Index; $MaskIndex++) {
+      if ($Mask[$MaskIndex] -notin @("`r", "`n")) { $Mask[$MaskIndex] = ' ' }
+    }
+  }
+  $MaskedSource = -join $Mask
+  $HeaderMatches = @([regex]::Matches($MaskedSource, '(?m)^#\[cfg\(test\)\]\r?\n(?:mod tests|pub\(crate\) mod tests)[ \t]*\{'))
+  $TerminalTestModules = @()
+  foreach ($HeaderMatch in $HeaderMatches) {
+    $ModuleBraceIndex = $HeaderMatch.Index + $HeaderMatch.Length - 1
+    $ModuleDepth = 1
+    $ModuleClosingBraceIndex = -1
+    for ($Index = $ModuleBraceIndex + 1; $Index -lt $MaskedSource.Length; $Index++) {
+      if ($MaskedSource[$Index] -eq '{') { $ModuleDepth++ }
+      elseif ($MaskedSource[$Index] -eq '}') {
+        $ModuleDepth--
+        if ($ModuleDepth -eq 0) { $ModuleClosingBraceIndex = $Index; break }
+      }
+    }
+    if ($ModuleClosingBraceIndex -ge 0 -and [string]::IsNullOrWhiteSpace($MaskedSource.Substring($ModuleClosingBraceIndex + 1))) {
+      $TerminalTestModules += $HeaderMatch
+    }
+  }
+  if ($TerminalTestModules.Count -gt 1) { throw "Session AQ source extraction found ambiguous terminal test modules in $Path" }
+  if ($TerminalTestModules.Count -eq 0) { return $Source }
+  $TerminalTestModule = $TerminalTestModules[0]
+  return $Source.Substring(0, $TerminalTestModule.Index)
+}
+
+function Assert-HumF4CoreSourceAudit {
+  Write-Host '==> Replacement F4 mandatory private Core boundary source audit'
+  $F4CoreProduction = Get-AqRustProductionSource 'src/core_body.rs'
+  $F4AstProduction = Get-AqRustProductionSource 'src/ast.rs'
+  $F4ParserProduction = Get-AqRustProductionSource 'src/parser.rs'
+  $F4ParserTestSource = [System.IO.File]::ReadAllText((Resolve-Path 'src/parser.rs'))
+  if (-not [regex]::IsMatch($F4CoreProduction, 'pub\(crate\) fn analyze_does_section\s*\(\s*expectation:\s*CanonicalCoreSectionExpectation')) { throw 'Replacement F4 Core entry must accept only the lifetime-bound expectation' }
+  if (-not [regex]::IsMatch($F4CoreProduction, 'pub\(crate\) fn analyze_does_section_for_lowering\s*\(\s*expectation:\s*CanonicalCoreSectionExpectation')) { throw 'Replacement F4 private lowering entry must accept only the lifetime-bound expectation' }
+  if ([regex]::IsMatch($F4CoreProduction, 'analyze_does_section(?:_for_lowering)?\s*\([^)]*&\s*Section') -or $F4CoreProduction.Contains('analyze_does_section_raw')) { throw 'Replacement F4 raw-Section Core bypass was restored' }
+  $F4BodyReportShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub struct BodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
+  $F4CanonicalReportShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub\(crate\) struct CanonicalBodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
+  $F4CanonicalStatementShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub\(crate\) struct CanonicalBodyStatement\s*\{(?<body>.*?)^\k<indent>\}')
+  if (-not $F4BodyReportShape.Success -or $F4BodyReportShape.Groups['body'].Value.Contains('CanonicalExpression') -or -not $F4BodyReportShape.Groups['body'].Value.Contains('statements: Vec<BodyStatement>')) { throw 'Replacement F4 public BodyGrammarReport must remain authority-dropping ordinary statement transport' }
+  if (-not $F4CanonicalReportShape.Success -or -not $F4CanonicalReportShape.Groups['body'].Value.Contains('statements: Vec<CanonicalBodyStatement>')) { throw 'Replacement F4 private canonical report lost direct bound-statement ownership' }
+  if (-not $F4CanonicalStatementShape.Success -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('statement: BodyStatement') -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('canonical_expression: Option<CanonicalExpression>') -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage')) { throw 'Replacement F4 canonical statement must directly own one statement and its optional parser expression' }
+  if ($F4CoreProduction.Contains('canonical_expressions')) { throw 'Replacement F4 positional canonical-expression side vector was restored' }
+  $F4ValidatedConstructionShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)struct ValidatedBodyGrammarConstruction<''validated>\s*\{(?<body>.*?)^\k<indent>\}')
+  if (-not $F4CoreProduction.Contains('mod validated_construction {') -or -not $F4BodyReportShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage') -or -not $F4CanonicalReportShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage') -or -not $F4ValidatedConstructionShape.Success -or -not $F4ValidatedConstructionShape.Groups['body'].Value.Contains("validated: ValidatedCoreSection<'validated>") -or -not [regex]::IsMatch($F4CoreProduction, 'pub\(super\) fn build_body_grammar\s*\(\s*validated:\s*ValidatedCoreSection<''_>,\s*\)\s*->\s*CanonicalBodyGrammarReport') -or -not $F4CoreProduction.Contains('pub use validated_construction::BodyGrammarReport;') -or -not $F4CoreProduction.Contains('pub(crate) use validated_construction::{CanonicalBodyGrammarReport, CanonicalBodyStatement};')) { throw 'Replacement F4 BodyGrammarReport construction escaped the private validated marker' }
+  $F4PublicValidateIndex = $F4CoreProduction.IndexOf('let validated = expectation.validate()?;')
+  $F4PublicConstructIndex = $F4CoreProduction.IndexOf('validated_construction::build_body_grammar(validated).into_public_report()')
+  $F4LoweringEntryIndex = $F4CoreProduction.IndexOf('pub(crate) fn analyze_does_section_for_lowering')
+  $F4LoweringValidateIndex = $F4CoreProduction.IndexOf('.validate()', $F4LoweringEntryIndex)
+  $F4LoweringConstructIndex = $F4CoreProduction.IndexOf('validated_construction::build_body_grammar(validated)', $F4LoweringEntryIndex)
+  if ($F4PublicValidateIndex -lt 0 -or $F4PublicConstructIndex -le $F4PublicValidateIndex -or $F4PublicConstructIndex -ge $F4LoweringEntryIndex -or $F4LoweringEntryIndex -lt 0 -or $F4LoweringValidateIndex -le $F4LoweringEntryIndex -or $F4LoweringConstructIndex -le $F4LoweringValidateIndex) { throw 'Replacement F4 validation must remain before private Core construction' }
+  $F4PublicConversion = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)impl CanonicalBodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
+  $F4StatementConversion = [regex]::Match($F4CoreProduction, '(?s)fn into_public_statement\(self\) -> BodyStatement\s*\{(.*?)\n\s*\}')
+  if (-not $F4PublicConversion.Success -or -not $F4PublicConversion.Groups['body'].Value.Contains('.map(CanonicalBodyStatement::into_public_statement)') -or -not $F4PublicConversion.Groups['body'].Value.Contains('_validated_lineage: self._validated_lineage') -or $F4PublicConversion.Groups['body'].Value.Contains('canonical_expression') -or $F4PublicConversion.Groups['body'].Value.Contains('CanonicalExpression') -or -not $F4StatementConversion.Success -or $F4StatementConversion.Groups[1].Value.Trim() -cne 'self.statement') { throw 'Replacement F4 public BodyGrammarReport conversion must drop and never manufacture parser authority' }
+  if ([regex]::IsMatch($F4AstProduction, '#\[derive\([^\]]*(?:Clone|Copy|Default)[^\]]*\)\]\s*pub\(crate\) struct CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Clone for CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Copy for CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Default for CanonicalCoreSectionExpectation')) { throw 'Replacement F4 expectation must remain a non-cloneable lifetime-bound borrow' }
+  $F4ExpectationShape = [regex]::Match($F4AstProduction, '(?s)pub\(crate\) struct CanonicalCoreSectionExpectation<''a>\s*\{(.*?)\n\}')
+  $F4ProgramLocator = [regex]::Match($F4AstProduction, '(?s)pub\(crate\) fn canonical_core_expectation<''a>\(\s*&''a self,\s*item: &''a Item,\s*section: &''a Section,')
+  if (-not $F4ExpectationShape.Success -or -not $F4ProgramLocator.Success -or -not $F4ExpectationShape.Groups[1].Value.Contains("container: CanonicalCoreContainerRef<'a>") -or -not $F4ExpectationShape.Groups[1].Value.Contains("file: &'a SourceFile") -or -not $F4ExpectationShape.Groups[1].Value.Contains("item: &'a Item") -or -not $F4ExpectationShape.Groups[1].Value.Contains("section: &'a Section") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Clone)") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Copy)") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Default)")) { throw 'Replacement F4 stale expectation borrow topology drifted' }
+  $F4ProductionSources = [ordered]@{}
+  foreach ($SourceFile in Get-HumRepoRustSources) {
+    $F4ProductionSources[$SourceFile.RepoRelativePath] = Get-AqRustProductionSource $SourceFile.FullName
+  }
+  foreach ($Entry in $F4ProductionSources.GetEnumerator()) {
+    if ($Entry.Key -in @('src/ast.rs', 'src/parser.rs')) { continue }
+    if ([regex]::IsMatch($Entry.Value, 'CanonicalCore(?:FileWitness|OwnerWitness|SealCapability|ParseContext)::parser_issue\s*\(') -or [regex]::IsMatch($Entry.Value, '(?:SourceFile|App|TypeDef|Store|Task|Test|Section)::parser_new\s*\(') -or [regex]::IsMatch($Entry.Value, 'CanonicalCore(?:FileWitness|OwnerWitness|SealCapability|ParseContext)\s*\(') -or [regex]::IsMatch($Entry.Value, 'canonical_core_(?:file_witness|owner_witness|seal_capability)\s*:\s*Some\s*\(')) { throw "Replacement F4 valid-authority issuer escaped ast/parser: $($Entry.Key)" }
+  }
+  if ([regex]::Matches($F4AstProduction, 'pub\(crate\) fn parser_issue\(').Count -ne 4 -or [regex]::Matches($F4ParserProduction, '::parser_issue\(').Count -ne 4 -or [regex]::Matches($F4ParserProduction, 'SourceFile::parser_new\(').Count -ne 1 -or [regex]::Matches($F4ParserProduction, 'Item::(?:App|Type|Store|Task|Test)\([^\r\n]*::parser_new\(').Count -ne 5 -or [regex]::Matches($F4ParserProduction, 'Section::parser_new\(').Count -ne 1 -or [regex]::Matches($F4ProductionSources['src/app_entry.rs'], 'SourceFile::empty_non_authoritative\(').Count -ne 1) { throw 'Replacement F4 valid-authority issuer or installer inventory drifted' }
+  function Assert-F4ResourceCoreTopology([string]$Source) {
+    $ReportBuilder = [regex]::Match($Source, '(?ms)^fn check_task\s*\(.*?^\)\s*->\s*Option<ResourceItem>\s*\{(?<body>.*?)^\}')
+    $AccessImpl = [regex]::Match($Source, '(?ms)^impl<''report> ResourceProfileReportAccess<''report>\s*\{(?<body>.*?)^\}')
+    $AuthorityIssuer = if ($AccessImpl.Success) { [regex]::Match($AccessImpl.Groups['body'].Value, '(?ms)^    pub\(crate\) fn canonical_minimal_add_for\s*\(.*?^    \)\s*->\s*Option<VerifiedMinimalAddResource<''report>>\s*\{(?<body>.*?)^    \}') } else { $null }
+    if (-not $ReportBuilder.Success -or $null -eq $AuthorityIssuer -or -not $AuthorityIssuer.Success) { throw 'Replacement F4 resource Core consumers must remain in check_task and ResourceProfileReportAccess::canonical_minimal_add_for' }
+    $ReportBody = $ReportBuilder.Groups['body'].Value
+    $AuthorityBody = $AuthorityIssuer.Groups['body'].Value
+    if ([regex]::Matches($Source, '\banalyze_does_section\s*\(').Count -ne 2 -or [regex]::Matches($ReportBody, '\banalyze_does_section\s*\(').Count -ne 1 -or [regex]::Matches($AuthorityBody, '\banalyze_does_section\s*\(').Count -ne 1) { throw 'Replacement F4 resource Core consumers must remain exactly one report-builder call plus one authority-issuance call' }
+    if (-not [regex]::IsMatch($ReportBody, 'let body\s*=\s*core_body::analyze_does_section\s*\(\s*program\s*\.canonical_core_expectation\s*\(\s*item\s*,\s*does\s*\)\s*\.expect\s*\(\s*"live resource task must have parser authority"\s*\)\s*,?\s*\)\s*;') -or -not [regex]::IsMatch($ReportBody, 'task_resource_checks\s*\(\s*task\s*,\s*&declarations\s*,\s*&body\.statements\s*,')) { throw 'Replacement F4 resource report construction must consume and use one fresh Program-owned Core expectation in check_task' }
+    $AuthorityCall = [regex]::Match($AuthorityBody, 'let body\s*=\s*core_body::analyze_does_section\s*\(\s*self\.program\.canonical_core_expectation\s*\(\s*item\s*,\s*does\s*\)\.ok\s*\(\s*\)\?\s*,?\s*\)\s*;')
+    $AuthorityIssueIndex = $AuthorityBody.IndexOf('.then_some(VerifiedMinimalAddResource')
+    if (-not $AuthorityCall.Success -or $AuthorityIssueIndex -le $AuthorityCall.Index -or -not [regex]::IsMatch($AuthorityBody, 'body\.statements\.len\s*\(\s*\)\s*==\s*1\s*&&\s*body\.statements\.iter\s*\(\s*\)\.all')) { throw 'Replacement F4 resource authority issuance must independently consume and use the live authenticated body before issuing VerifiedMinimalAddResource' }
+  }
+  Assert-F4ResourceCoreTopology $F4ProductionSources['src/resource_check.rs']
+  $F4ConsumerCalls = [ordered]@{
+    'src/check.rs' = 1
+    'src/core_lower.rs' = 0
+    'src/core_preview.rs' = 1
+    'src/effect_check.rs' = 1
+    'src/full_type_check.rs' = 1
+    'src/ir_readiness.rs' = 2
+    'src/ownership_check.rs' = 1
+    'src/path_boundary.rs' = 2
+    'src/predicate.rs' = 1
+    'src/resolve.rs' = 1
+    'src/resource_check.rs' = 2
+    'src/run.rs' = 3
+    'src/type_check.rs' = 1
+    'src/typed_failure.rs' = 1
+  }
+  $F4ProductionCallCount = 0
+  $F4PrivateLoweringCallCount = 0
+  foreach ($Entry in $F4ProductionSources.GetEnumerator()) {
+    if ($Entry.Key -eq 'src/core_body.rs') { continue }
+    $PublicCount = [regex]::Matches($Entry.Value, '\banalyze_does_section\s*\(').Count
+    $PrivateCount = [regex]::Matches($Entry.Value, '\banalyze_does_section_for_lowering\s*\(').Count
+    if (($PublicCount + $PrivateCount) -gt 0 -and -not $F4ConsumerCalls.Contains($Entry.Key)) { throw "Replacement F4 unregistered Core consumer escaped the exact inventory: $($Entry.Key)" }
+    if ([regex]::IsMatch($Entry.Value, '(?:map|and_then|filter_map)\s*\(\s*(?:crate::)?core_body::analyze_does_section(?:_for_lowering)?') -or [regex]::IsMatch($Entry.Value, '=\s*(?:crate::)?core_body::analyze_does_section(?:_for_lowering)?\s*[;,]')) { throw "Replacement F4 production callback bypassed fresh expectation location in $($Entry.Key)" }
+  }
+  foreach ($Entry in $F4ConsumerCalls.GetEnumerator()) {
+    $Production = Get-AqRustProductionSource $Entry.Key
+    $Count = [regex]::Matches($Production, '\banalyze_does_section\s*\(').Count
+    if ($Count -ne $Entry.Value) { throw "Replacement F4 Core caller inventory drifted for $($Entry.Key): expected $($Entry.Value), found $Count" }
+    $PrivateCount = [regex]::Matches($Production, '\banalyze_does_section_for_lowering\s*\(').Count
+    $ExpectedPrivateCount = if ($Entry.Key -eq 'src/core_lower.rs') { 1 } else { 0 }
+    if ($PrivateCount -ne $ExpectedPrivateCount) { throw "Replacement F4 private lowering caller inventory drifted for $($Entry.Key): expected $ExpectedPrivateCount, found $PrivateCount" }
+    $F4ProductionCallCount += $Count
+    $F4PrivateLoweringCallCount += $PrivateCount
+  }
+  $F4CoreLowerProduction = $F4ProductionSources['src/core_lower.rs']
+  if ($F4CoreLowerProduction.Contains('canonical_expressions') -or -not $F4CoreLowerProduction.Contains('bound_statement: &CanonicalBodyStatement') -or -not $F4CoreLowerProduction.Contains('let statement = bound_statement.statement();') -or -not $F4CoreLowerProduction.Contains('let canonical_expression = bound_statement.canonical_expression();') -or [regex]::IsMatch($F4CoreLowerProduction, 'canonical_expression[^\r\n]*\.get\s*\(\s*index\s*\)')) { throw 'Replacement F4 Core lowering must consume parser authority directly from the current bound statement' }
+  $F4CombinedProductionCallCount = $F4ProductionCallCount + $F4PrivateLoweringCallCount
+  if ($F4ConsumerCalls.Count -ne 14 -or $F4ProductionCallCount -ne 18 -or $F4PrivateLoweringCallCount -ne 1 -or $F4CombinedProductionCallCount -ne 19) { throw "Replacement F4 must retain exactly 18 public plus one private lowering use across 14 consumer files, found $F4ProductionCallCount public and $F4PrivateLoweringCallCount private across $($F4ConsumerCalls.Count)" }
+  Write-Host "Replacement F4 inventory passed: registered=14 public=18 private=1 combined=19 core_verify_private=0 unregistered=0 issuers=4/4"
+  if (-not $F4ParserProduction.Contains('CanonicalCoreFileWitness::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreOwnerWitness::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreSealCapability::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreParseContext::parser_issue')) { throw 'Replacement F4 independent file, item, Section, and pre-Program authority issuance is incomplete' }
+  if (-not $F4ParserTestSource.Contains('assert_eq!(catalogue_count, 132)') -or -not $F4ParserTestSource.Contains('assert_eq!(pairs.len(), 8_646)')) { throw 'Replacement F4 independently supplied 132-field/8646-pair pins are missing' }
+  $F4AuditPin = [regex]::Match($F4ParserTestSource, '(?s)const REQUIRED_SOURCE_AUDIT_ARMS: \[&str; 13\] = \[(.*?)\];')
+  if (-not $F4AuditPin.Success -or [regex]::Matches($F4AuditPin.Groups[1].Value, '"Replacement F4 [^"]+"').Count -ne 13 -or -not $F4ParserTestSource.Contains('for arm in REQUIRED_SOURCE_AUDIT_ARMS')) { throw 'Replacement F4 F4-selector audit-arm pinning drifted' }
+}
+
+if ($F4CoreSourceOnly) {
+  try {
+    if ($PSBoundParameters.ContainsKey('SessionAqMainSourceOnly') -or $PSBoundParameters.ContainsKey('RepoRoot') -or
+        $PSBoundParameters.ContainsKey('EvidenceTier') -or $PSBoundParameters.ContainsKey('PhaseDiagnostics') -or
+        -not [string]::IsNullOrEmpty($env:HUM_EVIDENCE_RECEIPT)) {
+      throw 'F4 source-only mode cannot be combined with SessionAqMainSourceOnly, RepoRoot, EvidenceTier, PhaseDiagnostics or HUM_EVIDENCE_RECEIPT.'
+    }
+    $RepoRoot = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
+    Push-Location -LiteralPath $RepoRoot
+    try {
+      foreach ($SourceDirectory in 'src', 'crates', 'experiments') {
+        if ((Get-Item -LiteralPath $SourceDirectory) -isnot [IO.DirectoryInfo]) {
+          throw "F4 scan root is not a filesystem directory: $SourceDirectory"
+        }
+      }
+
+      # These map lookups precede the audit's direct reads of registered consumers.
+      $ExcludedAttributes = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System -bor [IO.FileAttributes]::ReparsePoint
+      foreach ($MapInput in 'src/app_entry.rs', 'src/resource_check.rs') {
+        $InputFile = Get-Item -LiteralPath $MapInput
+        if ($InputFile -isnot [IO.FileInfo] -or ($InputFile.Attributes -band $ExcludedAttributes) -ne 0) {
+          throw "F4 source map input is not an ordinary visible file: $MapInput"
+        }
+      }
+
+      try {
+        Assert-HumF4CoreSourceAudit 6>$null
+      } catch {
+        if (-not $_.Exception.WasThrownFromThrowStatement -or $_.Exception.Message -cnotmatch '^Replacement F4 ') { throw }
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+      }
+    } finally {
+      Pop-Location
+    }
+  } catch {
+    [Console]::Error.WriteLine("F4 Core source audit UNAVAILABLE - $($_.Exception.Message)")
+    exit 2
+  }
+  [Console]::WriteLine('F4 Core source audit passed (source-only)')
+  exit 0
 }
 
 if ($SessionAqMainSourceOnly) {
@@ -309,23 +546,6 @@ function Write-HumCargoListDiagnostic {
   }
 }
 
-function Get-HumRepoRustSources {
-  # Every .rs file compiled anywhere in the repository: the hum binary (src/),
-  # the workspace crates (crates/), and the experiments (experiments/) that CI
-  # still compiles and tests (e.g. the effect bake-off harness). Production
-  # audits must not silently miss code that moved out of src/. Excludes build
-  # output (target/) and .git by enumerating only the known source roots.
-  $Sources = @()
-  foreach ($Top in @('src', 'crates', 'experiments')) {
-    $Dir = Join-Path $RepoRoot $Top
-    if (-not (Test-Path -LiteralPath $Dir)) { continue }
-    foreach ($File in @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter '*.rs' -File)) {
-      $RepoRel = $File.FullName.Substring($RepoRoot.Length + 1).Replace([IO.Path]::DirectorySeparatorChar, '/')
-      $Sources += [pscustomobject]@{ FullName = $File.FullName; RepoRelativePath = $RepoRel }
-    }
-  }
-  return @($Sources | Sort-Object RepoRelativePath)
-}
 function Get-Wo25Sha256([byte[]]$Bytes) { $Hasher=[Security.Cryptography.SHA256]::Create();try{return -join ($Hasher.ComputeHash($Bytes)|ForEach-Object{$_.ToString('x2')})}finally{$Hasher.Dispose()} }
 function Initialize-Wo25WindowsToolchain { if($env:OS-cne'Windows_NT'){return};$VsWhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe';foreach($File in @($VsWhere)){if(-not[IO.File]::Exists($File)-or([IO.File]::GetAttributes($File)-band[IO.FileAttributes]::ReparsePoint)){throw 'Unit C toolchain resolver is not an ordinary file'}};$Install=(& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Select-Object -Unique);if(@($Install).Count-ne1-or-not[IO.Path]::IsPathFullyQualified($Install)){throw 'Unit C requires exactly one Visual Studio x64 toolchain'};$DevCmd=Join-Path $Install 'Common7\Tools\VsDevCmd.bat';if(-not[IO.File]::Exists($DevCmd)-or([IO.File]::GetAttributes($DevCmd)-band[IO.FileAttributes]::ReparsePoint)){throw 'Unit C VsDevCmd is not an ordinary file'};$Lines=@(& "$env:SystemRoot\System32\cmd.exe" /d /s /c "`"$DevCmd`" -arch=x64 -host_arch=x64 >nul && set");if($LASTEXITCODE-ne0){throw 'Unit C authenticated x64 environment construction failed'};$Required=@('INCLUDE','LIB','LIBPATH','VCINSTALLDIR','VCToolsInstallDir','VSCMD_ARG_HOST_ARCH','VSCMD_ARG_TGT_ARCH','WindowsSdkDir','WindowsSDKVersion');foreach($Key in $Required){$Matches=@($Lines|Where-Object{$_.StartsWith("$Key=",[StringComparison]::Ordinal)});if($Matches.Count-ne1){throw "Unit C toolchain binding is missing or ambiguous: $Key"};[Environment]::SetEnvironmentVariable($Key,$Matches[0].Substring($Key.Length+1),'Process')};$Paths=@($Lines|Where-Object{$_.StartsWith('PATH=',[StringComparison]::Ordinal)});if($Paths.Count-ne1){throw 'Unit C canonical PATH is missing or ambiguous'};Remove-Item Env:Path,Env:PATH -ErrorAction SilentlyContinue;[Environment]::SetEnvironmentVariable('PATH',$Paths[0].Substring(5),'Process');$Expected=Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe';$Effective=@([Environment]::GetEnvironmentVariable('PATH').Split(';')|ForEach-Object{Join-Path $_ 'link.exe'}|Where-Object{[IO.File]::Exists($_)}|Select-Object -First 1);if($Effective.Count-ne1-or-not([IO.Path]::GetFullPath($Effective[0]).Equals([IO.Path]::GetFullPath($Expected),[StringComparison]::OrdinalIgnoreCase))){throw 'Unit C authenticated effective linker differs'} }
 function Get-Wo25ExpectedMutationReceiptRecords { $Rows=@(@('I01','crates/hum-dev/src/commit_message.rs'),@('I02','crates/hum-dev/src/identity.rs'),@('I03','crates/hum-dev/src/summary.rs'),@('I04','crates/hum-dev/src/cleanup.rs'),@('I05','crates/hum-dev/src/status.rs'),@('I06','crates/hum-dev/src/status.rs'),@('I07','crates/hum-dev/src/status.rs'),@('I08','crates/hum-dev/src/shell.rs'));@($Rows|ForEach-Object{"$($_[0])|rejected|$(Get-Wo25Sha256 ([IO.File]::ReadAllBytes((Join-Path $RepoRoot $_[1]))))"}) }
@@ -3334,81 +3554,6 @@ function Invoke-HumWo22Wo23MutationCampaigns {
   }
 }
 
-function Get-AqRustProductionSource([string]$Path) {
-  $Source = [System.IO.File]::ReadAllText((Resolve-Path $Path))
-  $Mask = $Source.ToCharArray()
-  $Index = 0
-  while ($Index -lt $Source.Length) {
-    $Start = $Index
-    if ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '/') {
-      $Index += 2
-      while ($Index -lt $Source.Length -and $Source[$Index] -notin @("`r", "`n")) { $Index++ }
-    } elseif ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '*') {
-      $CommentDepth = 1
-      $Index += 2
-      while ($Index -lt $Source.Length -and $CommentDepth -gt 0) {
-        if ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '/' -and $Source[$Index + 1] -eq '*') { $CommentDepth++; $Index += 2 }
-        elseif ($Index + 1 -lt $Source.Length -and $Source[$Index] -eq '*' -and $Source[$Index + 1] -eq '/') { $CommentDepth--; $Index += 2 }
-        else { $Index++ }
-      }
-    } else {
-      $RawCursor = $Index
-      if ($RawCursor + 1 -lt $Source.Length -and $Source[$RawCursor] -in @('b', 'c') -and $Source[$RawCursor + 1] -eq 'r') { $RawCursor++ }
-      if ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq 'r') {
-        $RawCursor++
-        $HashStart = $RawCursor
-        while ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq '#') { $RawCursor++ }
-        if ($RawCursor -lt $Source.Length -and $Source[$RawCursor] -eq '"') {
-          $RawDelimiter = '"' + ('#' * ($RawCursor - $HashStart))
-          $RawEnd = $Source.IndexOf($RawDelimiter, $RawCursor + 1, [System.StringComparison]::Ordinal)
-          $Index = if ($RawEnd -lt 0) { $Source.Length } else { $RawEnd + $RawDelimiter.Length }
-        }
-      }
-      if ($Index -eq $Start -and $Source[$Index] -eq '"') {
-        $Index++
-        while ($Index -lt $Source.Length) {
-          if ($Source[$Index] -eq [char]92) { $Index = [Math]::Min($Index + 2, $Source.Length); continue }
-          $ClosingQuote = $Source[$Index] -eq '"'
-          $Index++
-          if ($ClosingQuote) { break }
-        }
-      } elseif ($Index -eq $Start -and $Source[$Index] -eq "'") {
-        $CharCursor = $Index + 1
-        while ($CharCursor -lt $Source.Length -and $Source[$CharCursor] -notin @("'", "`r", "`n")) {
-          if ($Source[$CharCursor] -eq [char]92) { $CharCursor = [Math]::Min($CharCursor + 2, $Source.Length) } else { $CharCursor++ }
-        }
-        if ($CharCursor -lt $Source.Length -and $Source[$CharCursor] -eq "'") { $Index = $CharCursor + 1 }
-      }
-      if ($Index -eq $Start) { $Index++; continue }
-    }
-    for ($MaskIndex = $Start; $MaskIndex -lt $Index; $MaskIndex++) {
-      if ($Mask[$MaskIndex] -notin @("`r", "`n")) { $Mask[$MaskIndex] = ' ' }
-    }
-  }
-  $MaskedSource = -join $Mask
-  $HeaderMatches = @([regex]::Matches($MaskedSource, '(?m)^#\[cfg\(test\)\]\r?\n(?:mod tests|pub\(crate\) mod tests)[ \t]*\{'))
-  $TerminalTestModules = @()
-  foreach ($HeaderMatch in $HeaderMatches) {
-    $ModuleBraceIndex = $HeaderMatch.Index + $HeaderMatch.Length - 1
-    $ModuleDepth = 1
-    $ModuleClosingBraceIndex = -1
-    for ($Index = $ModuleBraceIndex + 1; $Index -lt $MaskedSource.Length; $Index++) {
-      if ($MaskedSource[$Index] -eq '{') { $ModuleDepth++ }
-      elseif ($MaskedSource[$Index] -eq '}') {
-        $ModuleDepth--
-        if ($ModuleDepth -eq 0) { $ModuleClosingBraceIndex = $Index; break }
-      }
-    }
-    if ($ModuleClosingBraceIndex -ge 0 -and [string]::IsNullOrWhiteSpace($MaskedSource.Substring($ModuleClosingBraceIndex + 1))) {
-      $TerminalTestModules += $HeaderMatch
-    }
-  }
-  if ($TerminalTestModules.Count -gt 1) { throw "Session AQ source extraction found ambiguous terminal test modules in $Path" }
-  if ($TerminalTestModules.Count -eq 0) { return $Source }
-  $TerminalTestModule = $TerminalTestModules[0]
-  return $Source.Substring(0, $TerminalTestModule.Index)
-}
-
 function Invoke-HumCompilerFrontChecks {
   param([string] $Cargo, [string] $Hum)
   $MainSource = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'src/main.rs'))
@@ -4255,103 +4400,7 @@ task malformed() -> UInt {
     }
   }
   Assert-AqRustProductionSourceContract
-  Write-Host '==> Replacement F4 mandatory private Core boundary source audit'
-  $F4CoreProduction = Get-AqRustProductionSource 'src/core_body.rs'
-  $F4AstProduction = Get-AqRustProductionSource 'src/ast.rs'
-  $F4ParserProduction = Get-AqRustProductionSource 'src/parser.rs'
-  $F4ParserTestSource = [System.IO.File]::ReadAllText((Resolve-Path 'src/parser.rs'))
-  if (-not [regex]::IsMatch($F4CoreProduction, 'pub\(crate\) fn analyze_does_section\s*\(\s*expectation:\s*CanonicalCoreSectionExpectation')) { throw 'Replacement F4 Core entry must accept only the lifetime-bound expectation' }
-  if (-not [regex]::IsMatch($F4CoreProduction, 'pub\(crate\) fn analyze_does_section_for_lowering\s*\(\s*expectation:\s*CanonicalCoreSectionExpectation')) { throw 'Replacement F4 private lowering entry must accept only the lifetime-bound expectation' }
-  if ([regex]::IsMatch($F4CoreProduction, 'analyze_does_section(?:_for_lowering)?\s*\([^)]*&\s*Section') -or $F4CoreProduction.Contains('analyze_does_section_raw')) { throw 'Replacement F4 raw-Section Core bypass was restored' }
-  $F4BodyReportShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub struct BodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
-  $F4CanonicalReportShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub\(crate\) struct CanonicalBodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
-  $F4CanonicalStatementShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)pub\(crate\) struct CanonicalBodyStatement\s*\{(?<body>.*?)^\k<indent>\}')
-  if (-not $F4BodyReportShape.Success -or $F4BodyReportShape.Groups['body'].Value.Contains('CanonicalExpression') -or -not $F4BodyReportShape.Groups['body'].Value.Contains('statements: Vec<BodyStatement>')) { throw 'Replacement F4 public BodyGrammarReport must remain authority-dropping ordinary statement transport' }
-  if (-not $F4CanonicalReportShape.Success -or -not $F4CanonicalReportShape.Groups['body'].Value.Contains('statements: Vec<CanonicalBodyStatement>')) { throw 'Replacement F4 private canonical report lost direct bound-statement ownership' }
-  if (-not $F4CanonicalStatementShape.Success -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('statement: BodyStatement') -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('canonical_expression: Option<CanonicalExpression>') -or -not $F4CanonicalStatementShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage')) { throw 'Replacement F4 canonical statement must directly own one statement and its optional parser expression' }
-  if ($F4CoreProduction.Contains('canonical_expressions')) { throw 'Replacement F4 positional canonical-expression side vector was restored' }
-  $F4ValidatedConstructionShape = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)struct ValidatedBodyGrammarConstruction<''validated>\s*\{(?<body>.*?)^\k<indent>\}')
-  if (-not $F4CoreProduction.Contains('mod validated_construction {') -or -not $F4BodyReportShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage') -or -not $F4CanonicalReportShape.Groups['body'].Value.Contains('_validated_lineage: ValidatedBodyGrammarLineage') -or -not $F4ValidatedConstructionShape.Success -or -not $F4ValidatedConstructionShape.Groups['body'].Value.Contains("validated: ValidatedCoreSection<'validated>") -or -not [regex]::IsMatch($F4CoreProduction, 'pub\(super\) fn build_body_grammar\s*\(\s*validated:\s*ValidatedCoreSection<''_>,\s*\)\s*->\s*CanonicalBodyGrammarReport') -or -not $F4CoreProduction.Contains('pub use validated_construction::BodyGrammarReport;') -or -not $F4CoreProduction.Contains('pub(crate) use validated_construction::{CanonicalBodyGrammarReport, CanonicalBodyStatement};')) { throw 'Replacement F4 BodyGrammarReport construction escaped the private validated marker' }
-  $F4PublicValidateIndex = $F4CoreProduction.IndexOf('let validated = expectation.validate()?;')
-  $F4PublicConstructIndex = $F4CoreProduction.IndexOf('validated_construction::build_body_grammar(validated).into_public_report()')
-  $F4LoweringEntryIndex = $F4CoreProduction.IndexOf('pub(crate) fn analyze_does_section_for_lowering')
-  $F4LoweringValidateIndex = $F4CoreProduction.IndexOf('.validate()', $F4LoweringEntryIndex)
-  $F4LoweringConstructIndex = $F4CoreProduction.IndexOf('validated_construction::build_body_grammar(validated)', $F4LoweringEntryIndex)
-  if ($F4PublicValidateIndex -lt 0 -or $F4PublicConstructIndex -le $F4PublicValidateIndex -or $F4PublicConstructIndex -ge $F4LoweringEntryIndex -or $F4LoweringEntryIndex -lt 0 -or $F4LoweringValidateIndex -le $F4LoweringEntryIndex -or $F4LoweringConstructIndex -le $F4LoweringValidateIndex) { throw 'Replacement F4 validation must remain before private Core construction' }
-  $F4PublicConversion = [regex]::Match($F4CoreProduction, '(?ms)^(?<indent>[ \t]*)impl CanonicalBodyGrammarReport\s*\{(?<body>.*?)^\k<indent>\}')
-  $F4StatementConversion = [regex]::Match($F4CoreProduction, '(?s)fn into_public_statement\(self\) -> BodyStatement\s*\{(.*?)\n\s*\}')
-  if (-not $F4PublicConversion.Success -or -not $F4PublicConversion.Groups['body'].Value.Contains('.map(CanonicalBodyStatement::into_public_statement)') -or -not $F4PublicConversion.Groups['body'].Value.Contains('_validated_lineage: self._validated_lineage') -or $F4PublicConversion.Groups['body'].Value.Contains('canonical_expression') -or $F4PublicConversion.Groups['body'].Value.Contains('CanonicalExpression') -or -not $F4StatementConversion.Success -or $F4StatementConversion.Groups[1].Value.Trim() -cne 'self.statement') { throw 'Replacement F4 public BodyGrammarReport conversion must drop and never manufacture parser authority' }
-  if ([regex]::IsMatch($F4AstProduction, '#\[derive\([^\]]*(?:Clone|Copy|Default)[^\]]*\)\]\s*pub\(crate\) struct CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Clone for CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Copy for CanonicalCoreSectionExpectation') -or $F4AstProduction.Contains('impl Default for CanonicalCoreSectionExpectation')) { throw 'Replacement F4 expectation must remain a non-cloneable lifetime-bound borrow' }
-  $F4ExpectationShape = [regex]::Match($F4AstProduction, '(?s)pub\(crate\) struct CanonicalCoreSectionExpectation<''a>\s*\{(.*?)\n\}')
-  $F4ProgramLocator = [regex]::Match($F4AstProduction, '(?s)pub\(crate\) fn canonical_core_expectation<''a>\(\s*&''a self,\s*item: &''a Item,\s*section: &''a Section,')
-  if (-not $F4ExpectationShape.Success -or -not $F4ProgramLocator.Success -or -not $F4ExpectationShape.Groups[1].Value.Contains("container: CanonicalCoreContainerRef<'a>") -or -not $F4ExpectationShape.Groups[1].Value.Contains("file: &'a SourceFile") -or -not $F4ExpectationShape.Groups[1].Value.Contains("item: &'a Item") -or -not $F4ExpectationShape.Groups[1].Value.Contains("section: &'a Section") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Clone)") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Copy)") -or -not $F4ParserTestSource.Contains("assert_not_impl!(CanonicalCoreSectionExpectation<'static>, Default)")) { throw 'Replacement F4 stale expectation borrow topology drifted' }
-  $F4ProductionSources = [ordered]@{}
-  foreach ($SourceFile in Get-HumRepoRustSources) {
-    $F4ProductionSources[$SourceFile.RepoRelativePath] = Get-AqRustProductionSource $SourceFile.FullName
-  }
-  foreach ($Entry in $F4ProductionSources.GetEnumerator()) {
-    if ($Entry.Key -in @('src/ast.rs', 'src/parser.rs')) { continue }
-    if ([regex]::IsMatch($Entry.Value, 'CanonicalCore(?:FileWitness|OwnerWitness|SealCapability|ParseContext)::parser_issue\s*\(') -or [regex]::IsMatch($Entry.Value, '(?:SourceFile|App|TypeDef|Store|Task|Test|Section)::parser_new\s*\(') -or [regex]::IsMatch($Entry.Value, 'CanonicalCore(?:FileWitness|OwnerWitness|SealCapability|ParseContext)\s*\(') -or [regex]::IsMatch($Entry.Value, 'canonical_core_(?:file_witness|owner_witness|seal_capability)\s*:\s*Some\s*\(')) { throw "Replacement F4 valid-authority issuer escaped ast/parser: $($Entry.Key)" }
-  }
-  if ([regex]::Matches($F4AstProduction, 'pub\(crate\) fn parser_issue\(').Count -ne 4 -or [regex]::Matches($F4ParserProduction, '::parser_issue\(').Count -ne 4 -or [regex]::Matches($F4ParserProduction, 'SourceFile::parser_new\(').Count -ne 1 -or [regex]::Matches($F4ParserProduction, 'Item::(?:App|Type|Store|Task|Test)\([^\r\n]*::parser_new\(').Count -ne 5 -or [regex]::Matches($F4ParserProduction, 'Section::parser_new\(').Count -ne 1 -or [regex]::Matches($F4ProductionSources['src/app_entry.rs'], 'SourceFile::empty_non_authoritative\(').Count -ne 1) { throw 'Replacement F4 valid-authority issuer or installer inventory drifted' }
-  function Assert-F4ResourceCoreTopology([string]$Source) {
-    $ReportBuilder = [regex]::Match($Source, '(?ms)^fn check_task\s*\(.*?^\)\s*->\s*Option<ResourceItem>\s*\{(?<body>.*?)^\}')
-    $AccessImpl = [regex]::Match($Source, '(?ms)^impl<''report> ResourceProfileReportAccess<''report>\s*\{(?<body>.*?)^\}')
-    $AuthorityIssuer = if ($AccessImpl.Success) { [regex]::Match($AccessImpl.Groups['body'].Value, '(?ms)^    pub\(crate\) fn canonical_minimal_add_for\s*\(.*?^    \)\s*->\s*Option<VerifiedMinimalAddResource<''report>>\s*\{(?<body>.*?)^    \}') } else { $null }
-    if (-not $ReportBuilder.Success -or $null -eq $AuthorityIssuer -or -not $AuthorityIssuer.Success) { throw 'Replacement F4 resource Core consumers must remain in check_task and ResourceProfileReportAccess::canonical_minimal_add_for' }
-    $ReportBody = $ReportBuilder.Groups['body'].Value
-    $AuthorityBody = $AuthorityIssuer.Groups['body'].Value
-    if ([regex]::Matches($Source, '\banalyze_does_section\s*\(').Count -ne 2 -or [regex]::Matches($ReportBody, '\banalyze_does_section\s*\(').Count -ne 1 -or [regex]::Matches($AuthorityBody, '\banalyze_does_section\s*\(').Count -ne 1) { throw 'Replacement F4 resource Core consumers must remain exactly one report-builder call plus one authority-issuance call' }
-    if (-not [regex]::IsMatch($ReportBody, 'let body\s*=\s*core_body::analyze_does_section\s*\(\s*program\s*\.canonical_core_expectation\s*\(\s*item\s*,\s*does\s*\)\s*\.expect\s*\(\s*"live resource task must have parser authority"\s*\)\s*,?\s*\)\s*;') -or -not [regex]::IsMatch($ReportBody, 'task_resource_checks\s*\(\s*task\s*,\s*&declarations\s*,\s*&body\.statements\s*,')) { throw 'Replacement F4 resource report construction must consume and use one fresh Program-owned Core expectation in check_task' }
-    $AuthorityCall = [regex]::Match($AuthorityBody, 'let body\s*=\s*core_body::analyze_does_section\s*\(\s*self\.program\.canonical_core_expectation\s*\(\s*item\s*,\s*does\s*\)\.ok\s*\(\s*\)\?\s*,?\s*\)\s*;')
-    $AuthorityIssueIndex = $AuthorityBody.IndexOf('.then_some(VerifiedMinimalAddResource')
-    if (-not $AuthorityCall.Success -or $AuthorityIssueIndex -le $AuthorityCall.Index -or -not [regex]::IsMatch($AuthorityBody, 'body\.statements\.len\s*\(\s*\)\s*==\s*1\s*&&\s*body\.statements\.iter\s*\(\s*\)\.all')) { throw 'Replacement F4 resource authority issuance must independently consume and use the live authenticated body before issuing VerifiedMinimalAddResource' }
-  }
-  Assert-F4ResourceCoreTopology $F4ProductionSources['src/resource_check.rs']
-  $F4ConsumerCalls = [ordered]@{
-    'src/check.rs' = 1
-    'src/core_lower.rs' = 0
-    'src/core_preview.rs' = 1
-    'src/effect_check.rs' = 1
-    'src/full_type_check.rs' = 1
-    'src/ir_readiness.rs' = 2
-    'src/ownership_check.rs' = 1
-    'src/path_boundary.rs' = 2
-    'src/predicate.rs' = 1
-    'src/resolve.rs' = 1
-    'src/resource_check.rs' = 2
-    'src/run.rs' = 3
-    'src/type_check.rs' = 1
-    'src/typed_failure.rs' = 1
-  }
-  $F4ProductionCallCount = 0
-  $F4PrivateLoweringCallCount = 0
-  foreach ($Entry in $F4ProductionSources.GetEnumerator()) {
-    if ($Entry.Key -eq 'src/core_body.rs') { continue }
-    $PublicCount = [regex]::Matches($Entry.Value, '\banalyze_does_section\s*\(').Count
-    $PrivateCount = [regex]::Matches($Entry.Value, '\banalyze_does_section_for_lowering\s*\(').Count
-    if (($PublicCount + $PrivateCount) -gt 0 -and -not $F4ConsumerCalls.Contains($Entry.Key)) { throw "Replacement F4 unregistered Core consumer escaped the exact inventory: $($Entry.Key)" }
-    if ([regex]::IsMatch($Entry.Value, '(?:map|and_then|filter_map)\s*\(\s*(?:crate::)?core_body::analyze_does_section(?:_for_lowering)?') -or [regex]::IsMatch($Entry.Value, '=\s*(?:crate::)?core_body::analyze_does_section(?:_for_lowering)?\s*[;,]')) { throw "Replacement F4 production callback bypassed fresh expectation location in $($Entry.Key)" }
-  }
-  foreach ($Entry in $F4ConsumerCalls.GetEnumerator()) {
-    $Production = Get-AqRustProductionSource $Entry.Key
-    $Count = [regex]::Matches($Production, '\banalyze_does_section\s*\(').Count
-    if ($Count -ne $Entry.Value) { throw "Replacement F4 Core caller inventory drifted for $($Entry.Key): expected $($Entry.Value), found $Count" }
-    $PrivateCount = [regex]::Matches($Production, '\banalyze_does_section_for_lowering\s*\(').Count
-    $ExpectedPrivateCount = if ($Entry.Key -eq 'src/core_lower.rs') { 1 } else { 0 }
-    if ($PrivateCount -ne $ExpectedPrivateCount) { throw "Replacement F4 private lowering caller inventory drifted for $($Entry.Key): expected $ExpectedPrivateCount, found $PrivateCount" }
-    $F4ProductionCallCount += $Count
-    $F4PrivateLoweringCallCount += $PrivateCount
-  }
-  $F4CoreLowerProduction = $F4ProductionSources['src/core_lower.rs']
-  if ($F4CoreLowerProduction.Contains('canonical_expressions') -or -not $F4CoreLowerProduction.Contains('bound_statement: &CanonicalBodyStatement') -or -not $F4CoreLowerProduction.Contains('let statement = bound_statement.statement();') -or -not $F4CoreLowerProduction.Contains('let canonical_expression = bound_statement.canonical_expression();') -or [regex]::IsMatch($F4CoreLowerProduction, 'canonical_expression[^\r\n]*\.get\s*\(\s*index\s*\)')) { throw 'Replacement F4 Core lowering must consume parser authority directly from the current bound statement' }
-  $F4CombinedProductionCallCount = $F4ProductionCallCount + $F4PrivateLoweringCallCount
-  if ($F4ConsumerCalls.Count -ne 14 -or $F4ProductionCallCount -ne 18 -or $F4PrivateLoweringCallCount -ne 1 -or $F4CombinedProductionCallCount -ne 19) { throw "Replacement F4 must retain exactly 18 public plus one private lowering use across 14 consumer files, found $F4ProductionCallCount public and $F4PrivateLoweringCallCount private across $($F4ConsumerCalls.Count)" }
-  Write-Host "Replacement F4 inventory passed: registered=14 public=18 private=1 combined=19 core_verify_private=0 unregistered=0 issuers=4/4"
-  if (-not $F4ParserProduction.Contains('CanonicalCoreFileWitness::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreOwnerWitness::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreSealCapability::parser_issue') -or -not $F4ParserProduction.Contains('CanonicalCoreParseContext::parser_issue')) { throw 'Replacement F4 independent file, item, Section, and pre-Program authority issuance is incomplete' }
-  if (-not $F4ParserTestSource.Contains('assert_eq!(catalogue_count, 132)') -or -not $F4ParserTestSource.Contains('assert_eq!(pairs.len(), 8_646)')) { throw 'Replacement F4 independently supplied 132-field/8646-pair pins are missing' }
-  $F4AuditPin = [regex]::Match($F4ParserTestSource, '(?s)const REQUIRED_SOURCE_AUDIT_ARMS: \[&str; 13\] = \[(.*?)\];')
-  if (-not $F4AuditPin.Success -or [regex]::Matches($F4AuditPin.Groups[1].Value, '"Replacement F4 [^"]+"').Count -ne 13 -or -not $F4ParserTestSource.Contains('for arm in REQUIRED_SOURCE_AUDIT_ARMS')) { throw 'Replacement F4 F4-selector audit-arm pinning drifted' }
+  . Assert-HumF4CoreSourceAudit
 
   Invoke-HumCompilerPrivacyChecks $Cargo
 

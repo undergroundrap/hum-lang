@@ -1193,7 +1193,7 @@ $SharedTokens=$null;$SharedErrors=$null
 $SharedAst=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$SharedTokens,[ref]$SharedErrors)
 Assert-Policy ($SharedErrors.Count -eq 0) 'Full shared source syntax'
 $SharedDefinitions=@{}
-foreach($Name in @('Invoke-HumCoreCheck','Invoke-HumRuntimeProgramChecks','Invoke-HumCompilerPrivacyChecks','Invoke-HumLanguageProgramChecks','Invoke-HumCompilerFrontChecks','Invoke-HumCompilerCorpusChecks','Invoke-HumCompilerCorpusPhase','Invoke-HumFullCorpusPart','Get-AqRustProductionSource','Assert-HumSessionAqMainSource')) {
+foreach($Name in @('Invoke-HumCoreCheck','Invoke-HumRuntimeProgramChecks','Invoke-HumCompilerPrivacyChecks','Invoke-HumLanguageProgramChecks','Invoke-HumCompilerFrontChecks','Invoke-HumCompilerCorpusChecks','Invoke-HumCompilerCorpusPhase','Invoke-HumFullCorpusPart','Get-HumRepoRustSources','Get-AqRustProductionSource','Assert-HumF4CoreSourceAudit','Assert-HumSessionAqMainSource')) {
   $Definitions=@($SharedAst.FindAll({param($Node)$Node -is [Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -ceq $Name},$true))
   $Top=@($SharedAst.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $Name})
   Assert-Policy ($Definitions.Count -eq 1 -and $Top.Count -eq 1 -and [object]::ReferenceEquals($Definitions[0],$Top[0])) "Full shared definition ownership: $Name"
@@ -1514,6 +1514,86 @@ $AqCorpusCalls=@($SharedDefinitions['Invoke-HumCompilerCorpusChecks'].Body.FindA
 },$true))
 Assert-Policy ($AqCorpusCalls.Count -eq 3) 'isolated corpus retains the three shared scanner calls'
 
+function Get-SourceAuditTextDigest([string] $Text) {
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
+}
+
+function Assert-HumF4CoreSourceOnlyRoutes([Management.Automation.Language.ScriptBlockAst] $Tree) {
+  $ModeParam = @($Tree.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'F4CoreSourceOnly' })
+  Assert-Policy ($ModeParam.Count -eq 1 -and $ModeParam[0].StaticType -eq [switch]) 'F4 source-only switch ownership'
+
+  $Startup = @($Tree.EndBlock.Statements | Where-Object { $_ -isnot [Management.Automation.Language.FunctionDefinitionAst] })
+  Assert-Policy ($Startup.Count -ge 3 -and $Startup[0].Extent.Text -ceq '$ErrorActionPreference = ''Stop''' -and
+    $Startup[1] -is [Management.Automation.Language.IfStatementAst] -and $Startup[1].Clauses[0].Item1.Extent.Text -ceq '$F4CoreSourceOnly') 'F4 source-only route is first after error policy'
+  $Route = $Startup[1]
+  # Bind the complete early route, including admission, read-only commands,
+  # information suppression and terminal exits. The two readers and assertion
+  # own separate pins, so this cannot hide a change behind a shared call.
+  Assert-Policy ((Get-SourceAuditTextDigest $Route.Extent.Text) -ceq 'e6281bf6e54db9d97fea03b3f3da4c806ea96745eb9eeddd2876a1529688859e') 'F4 source-only admission, effects and exits'
+
+  $Owners = @{}
+  foreach ($Name in 'Get-HumRepoRustSources','Get-AqRustProductionSource','Assert-HumF4CoreSourceAudit','Invoke-HumCompilerFrontChecks') {
+    $Definitions = @($Tree.FindAll({
+      param($Node)
+      $Node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        ($Node.Name -replace '^(?:global|local|script|private):', '') -eq $Name
+    }, $true))
+    Assert-Policy ($Definitions.Count -eq 1 -and $Definitions[0].Name -ceq $Name -and
+      [object]::ReferenceEquals($Definitions[0].Parent,$Tree.EndBlock)) "F4 source-only unique owner: $Name"
+    if ($Name -cne 'Invoke-HumCompilerFrontChecks') {
+      Assert-Policy ($Definitions[0].Extent.EndOffset -lt $Route.Extent.StartOffset) "F4 source-only early owner: $Name"
+    }
+    $Owners[$Name] = $Definitions[0]
+  }
+  $Statements = @($Owners['Assert-HumF4CoreSourceAudit'].Body.EndBlock.Statements)
+  Assert-Policy ($Statements.Count -eq 50) 'F4 assertion retains all original statements'
+  $First = $Statements[0].Extent.StartOffset
+  $Last = $Statements[-1].Extent.EndOffset
+  $Span = $Tree.Extent.Text.Substring($First - $Tree.Extent.StartOffset,$Last - $First)
+  Assert-Policy ((Get-SourceAuditTextDigest $Span) -ceq '466e7dad900e0a319c480d81b18547116a2fbf10ff0d4f653c8501f7b54cc105') 'F4 shared statement span is unchanged'
+
+  $Normal = @($Owners['Invoke-HumCompilerFrontChecks'].Body.EndBlock.Statements)
+  $DotCall = @($Normal | Where-Object { $_.Extent.Text -ceq '. Assert-HumF4CoreSourceAudit' })
+  $At = if ($DotCall.Count -eq 1) { [Array]::IndexOf($Normal,$DotCall[0]) } else { -1 }
+  Assert-Policy ($At -gt 0 -and $At -lt $Normal.Count - 1 -and
+    $Normal[$At - 1].Extent.Text -ceq 'Assert-AqRustProductionSourceContract' -and
+    $Normal[$At + 1].Extent.Text -ceq 'Invoke-HumCompilerPrivacyChecks $Cargo') 'F4 compiler front retains its dot-source scope and slot'
+  $Calls = @($Tree.FindAll({
+    param($Node) $Node -is [Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -eq 'Assert-HumF4CoreSourceAudit'
+  }, $true))
+  Assert-Policy ($Calls.Count -eq 2) 'F4 assertion has only its focused and compiler-front callers'
+  $Route.Extent.Text
+}
+
+$F4SourceRoute = Assert-HumF4CoreSourceOnlyRoutes $SharedAst
+$F4NormalCall = '. Assert-HumF4CoreSourceAudit'
+$F4FocusCall = 'Assert-HumF4CoreSourceAudit 6>$null'
+$F4PrivacyCall = 'Invoke-HumCompilerPrivacyChecks $Cargo'
+$F4Cases = @(
+  @('late focused route', $Source.Replace($F4SourceRoute, '') + [char]10 + $F4SourceRoute),
+  @('mixed AQ admission', $Source.Replace($F4SourceRoute, $F4SourceRoute.Replace('$PSBoundParameters.ContainsKey(''SessionAqMainSourceOnly'') -or ', ''))),
+  @('missing focused call', $Source.Replace($F4FocusCall, 'Write-Output ignored')),
+  @('focused fallthrough', $Source.Replace($F4SourceRoute, $F4SourceRoute.Replace('exit 0', ''))),
+  @('focused native invocation', $Source.Replace($F4FocusCall, "$F4FocusCall; cargo build")),
+  @('focused source write', $Source.Replace($F4FocusCall, "$F4FocusCall; Set-Content src/parser.rs changed")),
+  @('focused inventory breadcrumb', $Source.Replace($F4FocusCall, 'Assert-HumF4CoreSourceAudit')),
+  @('focused Full credit', $Source.Replace('F4 Core source audit passed (source-only)', 'All Hum preflight checks passed.')),
+  @('plain compiler call', $Source.Replace($F4NormalCall, 'Assert-HumF4CoreSourceAudit')),
+  @('duplicated compiler call', $Source.Replace($F4NormalCall, "$F4NormalCall; $F4NormalCall")),
+  @('case-variant duplicate call', $Source.Replace($F4NormalCall, "$F4NormalCall; assert-humf4coresourceaudit")),
+  @('late compiler call', $Source.Replace($F4NormalCall, '').Replace($F4PrivacyCall, "$F4PrivacyCall; $F4NormalCall")),
+  @('case-variant duplicate owner', $Source.Replace($F4SourceRoute, "function assert-humf4coresourceaudit {}" + [char]10 + $F4SourceRoute)),
+  @('scope-qualified duplicate owner', $Source.Replace($F4SourceRoute, "function script:Assert-HumF4CoreSourceAudit {}" + [char]10 + $F4SourceRoute)),
+  @('omitted final assertion', $Source.Replace("throw 'Replacement F4 F4-selector audit-arm pinning drifted'", 'return'))
+)
+foreach ($Case in $F4Cases) {
+  Assert-Policy ($Case[1] -cne $Source) "initialized F4 corruption: $($Case[0])"
+  $F4Tokens = $null; $F4Errors = $null
+  $F4Ast = [Management.Automation.Language.Parser]::ParseInput($Case[1],[ref]$F4Tokens,[ref]$F4Errors)
+  Assert-Policy ($F4Errors.Count -eq 0) "F4 corruption is valid PowerShell: $($Case[0])"
+  Assert-PolicyRejects { Assert-HumF4CoreSourceOnlyRoutes $F4Ast } "F4 rejects: $($Case[0])"
+}
+
 function Assert-HumSessionAqMainSourceRoutes([Management.Automation.Language.ScriptBlockAst] $Tree) {
   $Params = @($Tree.ParamBlock.Parameters)
   $ModeParam = @($Params | Where-Object { $_.Name.VariablePath.UserPath -ceq 'SessionAqMainSourceOnly' })
@@ -1522,11 +1602,11 @@ function Assert-HumSessionAqMainSourceRoutes([Management.Automation.Language.Scr
     $RootParam.Count -eq 1 -and $RootParam[0].StaticType -eq [string]) 'Session AQ source-only parameter ownership'
 
   $Startup = @($Tree.EndBlock.Statements | Where-Object { $_ -isnot [Management.Automation.Language.FunctionDefinitionAst] })
-  Assert-Policy ($Startup.Count -ge 2 -and $Startup[0].Extent.Text -ceq '$ErrorActionPreference = ''Stop''' -and
-    $Startup[1] -is [Management.Automation.Language.IfStatementAst] -and $Startup[1].Clauses.Count -eq 1 -and
-    $Startup[1].Clauses[0].Item1.Extent.Text -ceq '$SessionAqMainSourceOnly' -and
-    $null -eq $Startup[1].ElseClause) 'Session AQ source-only dispatch precedes preflight setup'
-  $Route = $Startup[1].Clauses[0].Item2
+  Assert-Policy ($Startup.Count -ge 3 -and $Startup[0].Extent.Text -ceq '$ErrorActionPreference = ''Stop''' -and
+    $Startup[1].Extent.Text -ceq $F4SourceRoute -and $Startup[2] -is [Management.Automation.Language.IfStatementAst] -and
+    $Startup[2].Clauses.Count -eq 1 -and $Startup[2].Clauses[0].Item1.Extent.Text -ceq '$SessionAqMainSourceOnly' -and
+    $null -eq $Startup[2].ElseClause) 'Session AQ source-only dispatch precedes preflight setup'
+  $Route = $Startup[2].Clauses[0].Item2
   $RouteStatements = @($Route.Statements)
   Assert-Policy ($RouteStatements.Count -eq 3 -and $RouteStatements[0] -is [Management.Automation.Language.TryStatementAst] -and
     $RouteStatements[1].Extent.Text -ceq '[Console]::WriteLine(''Session AQ main source audit passed (source-only)'')' -and
@@ -1573,7 +1653,7 @@ function Assert-HumSessionAqMainSourceRoutes([Management.Automation.Language.Scr
     $Node -is [Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -ceq 'Assert-HumSessionAqMainSource'
   }, $true))
   Assert-Policy ($AllCalls.Count -eq 2) 'Session AQ assertion has exactly two callers'
-  $Startup[1].Extent.Text
+  $Startup[2].Extent.Text
 }
 $AqSourceRoute = Assert-HumSessionAqMainSourceRoutes $SharedAst
 $AqCall = 'Assert-HumSessionAqMainSource'
@@ -1651,7 +1731,9 @@ Assert-Policy ($PidMismatch.Count -eq 1 -and $PidMismatch[0].Clauses[0].Item2.St
 # These pins protect the mechanically shared bodies from silent omissions.
 # They are source-closure evidence, never a claim that the full corpus ran.
 $CompilerBodies=@{
-  'Invoke-HumCompilerFrontChecks'='ecbf1bc3a9143b7ecc3cf71a6d1f9a297fe5bd55cc2a214790fac861f10259b9'
+  'Invoke-HumCompilerFrontChecks'='5b40a77c364f34e8fc97cb577e9a68195d8940c4f0210d6ff6bbdf111dcf24d2'
+  'Assert-HumF4CoreSourceAudit'='6a6a0b9e93645c757c07bd4bb258ee569885a2d79fe7f2f6eac561499be353fd'
+  'Get-HumRepoRustSources'='f42cf0d03d3cd6660f29d4cbefafde65d125933cd36652fb97de51508f027b2d'
   'Get-AqRustProductionSource'='51fe78de6bd0fe820c67ca238ed344ed8f45a12f9d74b34b8109d9a9ac6ac379'
   'Invoke-HumWo22Wo23MutationCampaigns'='853630100c06b135c7a806576ce280de12b9b7634872b24a1d62d5ffab967ec4'
   'Invoke-HumCompilerCorpusChecks'='21ed9e6c4fcf3b698f52830dd5d489b24bb0c121ee68330212c588f721a97649'
