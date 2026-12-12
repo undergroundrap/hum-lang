@@ -1,7 +1,6 @@
 # Hum Work Order 42 — Read-only F4 Core source audit
 
 Date: 2026-12-12
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #132.
 Owner: BDFL (Ocean).
 
