@@ -2,7 +2,7 @@
 
 Date: 2026-12-12
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #132.
 Owner: BDFL (Ocean).
 
 ## Evidence and predecessor
@@ -122,8 +122,42 @@ The proposed exception changes the local Full prerequisite for draft publication
 
 ## Current authorization gate
 
-Item A remains pending separate approval. Commit and publication require separate approval.
+PR #132 shipped the read-only F4 Core source audit. The reviewed head
+`e2fd7d3ebf8adc2a28f79f5621d2e90ba5903f3e` was based on `b3b30f56e64f96204cad77fad90dabbd3c1fb063`.
+The three-file diff had SHA-256 `a6832f84f175ffda4124c41b3774d60ea44ed373ca03d42fbd6b566d5a7ae941`.
+The tested integration `b4dda25eb3391ecb3234fac4cd4ee31790a80ed0` and the landed merge
+`a8606df6c6e952edea8c92014398ad6c53b55a04` both have the reviewed tree
+`96a6a77073938030e966507aa22ff3ec56d717db`.
 
-The owner may approve the exact record-only rotation and the proposed WO42 Item A validation route in this record. This rotation carries no Item A implementation, commit, publication, readiness or merge authority. The frozen invoice trial and Truth Harness remain parked.
+Automatic PR Full run `48998474256/1` passed all five jobs on that integration and tree.
+Windows passed main (`150709326555`), compiler corpus (`150709326262`) and mutations
+(`150709326265`). Ubuntu passed main (`150709326547`) and compiler corpus (`150709326280`).
+GitHub App `15368` reported `Hum required validation` as passed on the reviewed head
+(job `150721347296`). Its plan and all five job proofs identify the tested integration and tree.
+
+Windows Full main job `150709326555` emitted all three lines after the command echo
+in step 12, `Run Hum preflight`.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The raw step log has SHA-256 `e79d8f0decb7fc70d536f1f205b8f9c25e583def3c2ade6ce861b66e61aaed23`.
+The three timestamped lines have SHA-256 `99d35dc06afbdf9a492df008cb29fc8c71cd0d25efc28cec361e3291c8fa35b8`.
+
+Before readiness and again before merge, the newest eligible Main Full was scheduled
+run `48860900966/1`. Windows (job `150251400912`) and Ubuntu (job `150251401021`) passed.
+The run was 21.67 hours old from creation at both checks, within the 30-hour limit.
+
+Automatic post-merge Full run `49003322633/1` passed on the landed merge commit on
+Windows (job `150724964348`) and Ubuntu (job `150724964577`).
+Laptop Full remained **BLOCKED** under the WO42 Item A exception because the Windows
+PowerShell 5.1 execution policy remained `Restricted`.
+The focused source audit carries no Compiler, corpus, Full or merge credit.
+
+The frozen invoice trial and Truth Harness remain parked.
+Item A is complete. WO42 remains active. This record authorizes no new work.
 
 <!-- workorder-current-authorization-gate:end -->
