@@ -1,7 +1,6 @@
 # Hum Work Order 41 — Session AQ source-only check
 
 Date: 2026-12-11
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #129.
 Owner: BDFL (Ocean).
 
