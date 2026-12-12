@@ -78,6 +78,32 @@ combination with `-EvidenceTier`, `-PhaseDiagnostics` or a Full receipt.
 This result covers the main-source assertion. Compiler corpus, hosted Full,
 Windows PowerShell 5.1 capture and merge approval each require their own evidence.
 
+### F4 Core source audit
+
+From the checkout root, run this PowerShell 7 command.
+
+```powershell
+pwsh -NoProfile -File ./tools/check_all.ps1 -F4CoreSourceOnly
+```
+
+From another directory, use the absolute path to the intended checkout's
+`tools/check_all.ps1`. The script's checkout supplies the source, including
+untracked Rust files in the existing scan of `src/`, `crates/` and
+`experiments/`.
+
+`Assert-HumF4CoreSourceAudit` runs the same source assertions and readers as the
+Compiler front. The focused command reads source in PowerShell without
+writing files or launching another process.
+
+- Exit `0` prints `F4 Core source audit passed (source-only)` after the whole assertion returns.
+- Exit `1` prints the original F4 rejection on stderr.
+- Exit `2` prints `F4 Core source audit UNAVAILABLE` and the cause on stderr.
+
+Use the switch by itself. It excludes explicit `-SessionAqMainSourceOnly`,
+`-RepoRoot`, `-EvidenceTier`, `-PhaseDiagnostics` and nonempty
+`HUM_EVIDENCE_RECEIPT`. A source-only result carries no Compiler, corpus, Full
+or CI credit.
+
 ### Pre-push gates (BDFL ruling, 2026-09-25)
 
 The local pre-push gates are:
