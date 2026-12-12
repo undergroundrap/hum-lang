@@ -1,10 +1,62 @@
 param(
   [ValidateSet('Language', 'Runtime', 'Compiler', 'Fast', 'Exhaustive', 'Wo25UnitA', 'Wo25UnitB', 'Wo25UnitC', 'Wo25UnitCMutation')]
   [string] $EvidenceTier = 'Fast',
-  [string] $PhaseDiagnostics = ''
+  [string] $PhaseDiagnostics = '',
+  [switch] $SessionAqMainSourceOnly,
+  [string] $RepoRoot
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Assert-HumSessionAqMainSource {
+  $ApMainProductionSource = [regex]::Replace((Get-Content -Raw 'src/main.rs'), '(?s)#\[cfg\(test\)\].*$', '')
+  foreach ($ForbiddenMainCollector in @(
+    'diagnostic_occurrences.retain_codes',
+    'app_entry::diagnostic_occurrence_set(&program)',
+    'capability_root::diagnostic_occurrence_set(&program)',
+    'core_preview::diagnostic_occurrence_set_from_source',
+    'core_lower::validate_diagnostic_projection_from_source',
+    'core_verify::validate_diagnostic_projection_from_source',
+    'ir_readiness::validate_diagnostic_projection_from_source'
+  )) {
+    if ($ApMainProductionSource.Contains($ForbiddenMainCollector)) { throw "Session AP top-level main boundary contains unauthorized occurrence collection/validation: $ForbiddenMainCollector" }
+  }
+  if (-not $ApMainProductionSource.Contains('profile_check::diagnostic_transport_from_source') -or -not $ApMainProductionSource.Contains('graph::validate_diagnostic_occurrence_projection') -or -not $ApMainProductionSource.Contains('runtime_diagnostic_occurrences')) { throw 'Session AQ main must retain graph validation and add only the canonical runtime occurrence transport over load_program authority' }
+}
+
+if ($SessionAqMainSourceOnly) {
+  try {
+    if ($PSBoundParameters.ContainsKey('EvidenceTier') -or $PSBoundParameters.ContainsKey('PhaseDiagnostics') -or
+        -not [string]::IsNullOrEmpty($env:HUM_EVIDENCE_RECEIPT)) {
+      throw 'Source-only mode cannot be combined with EvidenceTier, PhaseDiagnostics or HUM_EVIDENCE_RECEIPT.'
+    }
+    if (-not $PSBoundParameters.ContainsKey('RepoRoot')) { $RepoRoot = Join-Path $PSScriptRoot '..' }
+    $SourceRoot = Get-Item -LiteralPath $RepoRoot
+    if ($SourceRoot -isnot [System.IO.DirectoryInfo]) { throw "Repository root is not a filesystem directory: $RepoRoot" }
+    Push-Location -LiteralPath $SourceRoot.FullName
+    try {
+      $MainSource = Get-Item -LiteralPath 'src/main.rs'
+      if ($MainSource -isnot [System.IO.FileInfo] -or $MainSource.Length -eq 0) {
+        throw 'src/main.rs must be a nonempty source file.'
+      }
+      try {
+        Assert-HumSessionAqMainSource
+      } catch {
+        if (-not $_.Exception.WasThrownFromThrowStatement) { throw }
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+      }
+    } finally {
+      Pop-Location
+    }
+  } catch {
+    [Console]::Error.WriteLine("Session AQ source audit UNAVAILABLE - $($_.Exception.Message)")
+    exit 2
+  }
+  [Console]::WriteLine('Session AQ main source audit passed (source-only)')
+  exit 0
+}
+if ($PSBoundParameters.ContainsKey('RepoRoot')) { throw 'RepoRoot requires SessionAqMainSourceOnly.' }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $GitRepoRoot = $RepoRoot.Replace([System.IO.Path]::DirectorySeparatorChar, '/')
@@ -4502,19 +4554,7 @@ function Invoke-HumCompilerCorpusChecks {
   $ApPredicateProductionSource = [regex]::Replace((Get-Content -Raw 'src/predicate.rs'), '(?s)#\[cfg\(test\)\].*$', '')
   if ($ApPredicateProductionSource.Contains('diagnostic_cause_for_reason') -or [regex]::IsMatch($ApPredicateProductionSource, '(?:self\.reason|issue\.reason|\breason)\s*==\s*"')) { throw 'Session AP predicate ownership must come from its closed typed cause, not rendered reason text' }
   if (-not $ApPredicateProductionSource.Contains('PredicateDiagnosticOwner::Predicate(cause)') -or -not $ApPredicateProductionSource.Contains('PredicateDiagnosticOwner::PathBoundary')) { throw 'Session AP predicate typed-owner transport evidence is missing' }
-  $ApMainProductionSource = [regex]::Replace((Get-Content -Raw 'src/main.rs'), '(?s)#\[cfg\(test\)\].*$', '')
-  foreach ($ForbiddenMainCollector in @(
-    'diagnostic_occurrences.retain_codes',
-    'app_entry::diagnostic_occurrence_set(&program)',
-    'capability_root::diagnostic_occurrence_set(&program)',
-    'core_preview::diagnostic_occurrence_set_from_source',
-    'core_lower::validate_diagnostic_projection_from_source',
-    'core_verify::validate_diagnostic_projection_from_source',
-    'ir_readiness::validate_diagnostic_projection_from_source'
-  )) {
-    if ($ApMainProductionSource.Contains($ForbiddenMainCollector)) { throw "Session AP top-level main boundary contains unauthorized occurrence collection/validation: $ForbiddenMainCollector" }
-  }
-  if (-not $ApMainProductionSource.Contains('profile_check::diagnostic_transport_from_source') -or -not $ApMainProductionSource.Contains('graph::validate_diagnostic_occurrence_projection') -or -not $ApMainProductionSource.Contains('runtime_diagnostic_occurrences')) { throw 'Session AQ main must retain graph validation and add only the canonical runtime occurrence transport over load_program authority' }
+  Assert-HumSessionAqMainSource
   $ApCoreValidationNeedle = '.validate_against("core_lower", &preview_authority)'
   $ApIrValidationNeedle = '.validate_against("ir_readiness", diagnostic_occurrences)'
   function Assert-ApCoreIrProductionValidation([string]$CoreSource, [string]$IrSource) {

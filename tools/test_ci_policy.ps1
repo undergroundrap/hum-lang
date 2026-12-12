@@ -1193,7 +1193,7 @@ $SharedTokens=$null;$SharedErrors=$null
 $SharedAst=[Management.Automation.Language.Parser]::ParseInput($Source,[ref]$SharedTokens,[ref]$SharedErrors)
 Assert-Policy ($SharedErrors.Count -eq 0) 'Full shared source syntax'
 $SharedDefinitions=@{}
-foreach($Name in @('Invoke-HumCoreCheck','Invoke-HumRuntimeProgramChecks','Invoke-HumCompilerPrivacyChecks','Invoke-HumLanguageProgramChecks','Invoke-HumCompilerFrontChecks','Invoke-HumCompilerCorpusChecks','Invoke-HumCompilerCorpusPhase','Invoke-HumFullCorpusPart','Get-AqRustProductionSource')) {
+foreach($Name in @('Invoke-HumCoreCheck','Invoke-HumRuntimeProgramChecks','Invoke-HumCompilerPrivacyChecks','Invoke-HumLanguageProgramChecks','Invoke-HumCompilerFrontChecks','Invoke-HumCompilerCorpusChecks','Invoke-HumCompilerCorpusPhase','Invoke-HumFullCorpusPart','Get-AqRustProductionSource','Assert-HumSessionAqMainSource')) {
   $Definitions=@($SharedAst.FindAll({param($Node)$Node -is [Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -ceq $Name},$true))
   $Top=@($SharedAst.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $Name})
   Assert-Policy ($Definitions.Count -eq 1 -and $Top.Count -eq 1 -and [object]::ReferenceEquals($Definitions[0],$Top[0])) "Full shared definition ownership: $Name"
@@ -1514,6 +1514,88 @@ $AqCorpusCalls=@($SharedDefinitions['Invoke-HumCompilerCorpusChecks'].Body.FindA
 },$true))
 Assert-Policy ($AqCorpusCalls.Count -eq 3) 'isolated corpus retains the three shared scanner calls'
 
+function Assert-HumSessionAqMainSourceRoutes([Management.Automation.Language.ScriptBlockAst] $Tree) {
+  $Params = @($Tree.ParamBlock.Parameters)
+  $ModeParam = @($Params | Where-Object { $_.Name.VariablePath.UserPath -ceq 'SessionAqMainSourceOnly' })
+  $RootParam = @($Params | Where-Object { $_.Name.VariablePath.UserPath -ceq 'RepoRoot' })
+  Assert-Policy ($ModeParam.Count -eq 1 -and $ModeParam[0].StaticType -eq [switch] -and
+    $RootParam.Count -eq 1 -and $RootParam[0].StaticType -eq [string]) 'Session AQ source-only parameter ownership'
+
+  $Startup = @($Tree.EndBlock.Statements | Where-Object { $_ -isnot [Management.Automation.Language.FunctionDefinitionAst] })
+  Assert-Policy ($Startup.Count -ge 2 -and $Startup[0].Extent.Text -ceq '$ErrorActionPreference = ''Stop''' -and
+    $Startup[1] -is [Management.Automation.Language.IfStatementAst] -and $Startup[1].Clauses.Count -eq 1 -and
+    $Startup[1].Clauses[0].Item1.Extent.Text -ceq '$SessionAqMainSourceOnly' -and
+    $null -eq $Startup[1].ElseClause) 'Session AQ source-only dispatch precedes preflight setup'
+  $Route = $Startup[1].Clauses[0].Item2
+  $RouteStatements = @($Route.Statements)
+  Assert-Policy ($RouteStatements.Count -eq 3 -and $RouteStatements[0] -is [Management.Automation.Language.TryStatementAst] -and
+    $RouteStatements[1].Extent.Text -ceq '[Console]::WriteLine(''Session AQ main source audit passed (source-only)'')' -and
+    $RouteStatements[2].Extent.Text -ceq 'exit 0') 'Session AQ source-only success exits without preflight fallthrough'
+  $Admission = $RouteStatements[0]
+  $Guard = $Admission.Body.Statements[0]
+  Assert-Policy ($Guard -is [Management.Automation.Language.IfStatementAst] -and $Guard.Clauses.Count -eq 1 -and
+    ($Guard.Clauses[0].Item1.Extent.Text -replace '\s+', ' ') -ceq
+      '$PSBoundParameters.ContainsKey(''EvidenceTier'') -or $PSBoundParameters.ContainsKey(''PhaseDiagnostics'') -or -not [string]::IsNullOrEmpty($env:HUM_EVIDENCE_RECEIPT)' -and
+    $Guard.Clauses[0].Item2.Statements[0] -is [Management.Automation.Language.ThrowStatementAst]) 'Session AQ source-only excludes profile, phase and receipt arguments'
+  $Location = $Admission.Body.Statements[-1]
+  Assert-Policy ($Location -is [Management.Automation.Language.TryStatementAst] -and
+    $Location.Finally.Statements.Count -eq 1 -and
+    $Location.Finally.Statements[0].Extent.Text -ceq 'Pop-Location') 'Session AQ source-only restores the checkout location'
+  $Audit = $Location.Body.Statements[-1]
+  Assert-Policy ($Audit -is [Management.Automation.Language.TryStatementAst] -and
+    $Audit.Body.Statements.Count -eq 1 -and (& $SharedCommand $Audit.Body.Statements[0] 'Assert-HumSessionAqMainSource') -and
+    $Audit.CatchClauses.Count -eq 1 -and $Audit.CatchClauses[0].Body.Statements[-1].Extent.Text -ceq 'exit 1' -and
+    $Admission.CatchClauses.Count -eq 1 -and $Admission.CatchClauses[0].Body.Statements[-1].Extent.Text -ceq 'exit 2') 'Session AQ source-only assertion and exit ownership'
+  $Commands = @($Route.FindAll({ param($Node) $Node -is [Management.Automation.Language.CommandAst] }, $true))
+  Assert-Policy (($Commands.GetCommandName() -join ',') -ceq 'Join-Path,Get-Item,Push-Location,Get-Item,Assert-HumSessionAqMainSource,Pop-Location' -and
+    @($Commands | Where-Object InvocationOperator -NE ([Management.Automation.Language.TokenKind]::Unknown)).Count -eq 0) 'Session AQ source-only has no native or evidence route'
+  $Methods = @($Route.FindAll({ param($Node)
+    $Node -is [Management.Automation.Language.InvokeMemberExpressionAst]
+  }, $true) | ForEach-Object { $_.Extent.Text })
+  Assert-Policy (($Methods -join ',') -ceq (
+    '$PSBoundParameters.ContainsKey(''EvidenceTier''),$PSBoundParameters.ContainsKey(''PhaseDiagnostics''),[string]::IsNullOrEmpty($env:HUM_EVIDENCE_RECEIPT),' +
+    '$PSBoundParameters.ContainsKey(''RepoRoot''),[Console]::Error.WriteLine($_.Exception.Message),' +
+    '[Console]::Error.WriteLine("Session AQ source audit UNAVAILABLE - $($_.Exception.Message)"),[Console]::WriteLine(''Session AQ main source audit passed (source-only)'')'
+  )) 'Session AQ source-only owns only its result output'
+
+  $Corpus = @($Tree.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq 'Invoke-HumCompilerCorpusChecks'
+  })
+  Assert-Policy ($Corpus.Count -eq 1) 'Session AQ corpus owner'
+  $Statements = @($Corpus[0].Body.EndBlock.Statements)
+  $Call = @($Statements | Where-Object { & $SharedCommand $_ 'Assert-HumSessionAqMainSource' })
+  $Index = if ($Call.Count -eq 1) { [Array]::IndexOf($Statements, $Call[0]) } else { -1 }
+  Assert-Policy ($Index -gt 0 -and $Index -lt $Statements.Count - 1 -and
+    $Statements[$Index - 1].Extent.Text.EndsWith('throw ''Session AP predicate typed-owner transport evidence is missing'' }', [StringComparison]::Ordinal) -and
+    $Statements[$Index + 1] -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $Statements[$Index + 1].Left.VariablePath.UserPath -ceq 'ApCoreValidationNeedle') 'Session AQ corpus call preserves its AP-before-AQ slot'
+  $AllCalls = @($Tree.FindAll({ param($Node)
+    $Node -is [Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -ceq 'Assert-HumSessionAqMainSource'
+  }, $true))
+  Assert-Policy ($AllCalls.Count -eq 2) 'Session AQ assertion has exactly two callers'
+  $Startup[1].Extent.Text
+}
+$AqSourceRoute = Assert-HumSessionAqMainSourceRoutes $SharedAst
+$AqCall = 'Assert-HumSessionAqMainSource'
+$AqCorpusCall = [regex]::Match($Source, '(?m)^  Assert-HumSessionAqMainSource\r?\n(?=  \$ApCoreValidationNeedle)').Value
+Assert-Policy ($AqCorpusCall.Length -gt 0) 'Session AQ corpus corruption target exists'
+$AqCases = @(
+  @('missing focused call', $Source.Replace($AqSourceRoute, $AqSourceRoute.Replace($AqCall, 'Write-Output ignored'))),
+  @('late focused route', $Source.Replace($AqSourceRoute, '') + [char]10 + $AqSourceRoute),
+  @('missing corpus call', $Source.Replace($AqCorpusCall, '')),
+  @('late corpus call', $Source.Replace($AqCorpusCall, '').Replace('  $ApIrValidationNeedle = ', $AqCorpusCall + '  $ApIrValidationNeedle = ')),
+  @('focused fallthrough', $Source.Replace($AqSourceRoute, $AqSourceRoute.Replace('exit 0', ''))),
+  @('focused native invocation', $Source.Replace($AqSourceRoute, $AqSourceRoute.Replace($AqCall, "$AqCall; cargo build"))),
+  @('focused Full credit', $Source.Replace($AqSourceRoute, $AqSourceRoute.Replace('Session AQ main source audit passed (source-only)', 'All Hum preflight checks passed.')))
+)
+foreach ($AqCase in $AqCases) {
+  Assert-Policy ($AqCase[1] -cne $Source) "initialized Session AQ corruption: $($AqCase[0])"
+  $AqTokens=$null; $AqErrors=$null
+  $AqAst=[Management.Automation.Language.Parser]::ParseInput($AqCase[1],[ref]$AqTokens,[ref]$AqErrors)
+  Assert-Policy ($AqErrors.Count -eq 0) "Session AQ corruption is valid PowerShell: $($AqCase[0])"
+  Assert-PolicyRejects { Assert-HumSessionAqMainSourceRoutes $AqAst } "Session AQ rejects: $($AqCase[0])"
+}
+
 & {
   . (Import-PolicyTestFunction $Source 'Get-Wo25UnitCProcessEvidence')
   $FixturePid=[int]::MaxValue-1
@@ -1572,7 +1654,8 @@ $CompilerBodies=@{
   'Invoke-HumCompilerFrontChecks'='ecbf1bc3a9143b7ecc3cf71a6d1f9a297fe5bd55cc2a214790fac861f10259b9'
   'Get-AqRustProductionSource'='51fe78de6bd0fe820c67ca238ed344ed8f45a12f9d74b34b8109d9a9ac6ac379'
   'Invoke-HumWo22Wo23MutationCampaigns'='853630100c06b135c7a806576ce280de12b9b7634872b24a1d62d5ffab967ec4'
-  'Invoke-HumCompilerCorpusChecks'='6a707093921c181bf9a85a1104c7ffb09cdf6b6418ce52b9a3faaa1ff9f31e25'
+  'Invoke-HumCompilerCorpusChecks'='21ed9e6c4fcf3b698f52830dd5d489b24bb0c121ee68330212c588f721a97649'
+  'Assert-HumSessionAqMainSource'='6bc7e48f079a505f76ffac3414a3c49d3acaa410f1ddae61ee81201de4077ec6'
   'Invoke-HumUseAfterMoveRuntimeCheck'='a7c5db7146519cba950ec4ba2de9a0f15bf505bbfde0bc855b2e49c9a74a34f8'
   'Invoke-HumUseAfterMoveProjectionCheck'='d1708df1234a0cbdf4f686d48facad32ccfb2bcc7baa834281d2246b748f41f0'
 }
