@@ -52,6 +52,32 @@ detection so both names participate. Its parents must match base/head. Record
 those SHAs, integration SHA/tree, profile and run/attempt. Base changes require
 fresh integration evidence.
 
+### Session AQ main source audit
+
+From the checkout root, run this PowerShell 7 command to check the Session AQ
+main-source condition that failed in PR #126.
+
+```powershell
+pwsh -NoProfile -File ./tools/check_all.ps1 -SessionAqMainSourceOnly
+```
+
+From another working directory, provide the script path and the checkout to
+inspect explicitly.
+
+```powershell
+pwsh -NoProfile -File /path/to/hum/tools/check_all.ps1 -SessionAqMainSourceOnly -RepoRoot /path/to/hum
+```
+
+The switch runs `Assert-HumSessionAqMainSource` in `tools/check_all.ps1`, the
+same assertion the compiler corpus uses for `src/main.rs`. It needs only the
+PowerShell process and that source file. Exit `0` reports a source-only pass.
+Exit `1` prints the existing AP or AQ rejection on stderr. Exit `2` reports
+`UNAVAILABLE` with the reason, such as a missing input or an incompatible
+combination with `-EvidenceTier`, `-PhaseDiagnostics` or a Full receipt.
+
+This result covers the main-source assertion. Compiler corpus, hosted Full,
+Windows PowerShell 5.1 capture and merge approval each require their own evidence.
+
 ### Pre-push gates (BDFL ruling, 2026-09-25)
 
 The local pre-push gates are:
