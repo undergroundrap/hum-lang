@@ -104,6 +104,59 @@ Use the switch by itself. It excludes explicit `-SessionAqMainSourceOnly`,
 `HUM_EVIDENCE_RECEIPT`. A source-only result carries no Compiler, corpus, Full
 or CI credit.
 
+### Local compiler feedback
+
+From the root of a trusted checkout, run one command after editing.
+
+```powershell
+pwsh -NoProfile -File ./tools/check_local_feedback.ps1
+```
+
+Use PowerShell 7.7, a native Rust toolchain with Cargo, a working linker and
+the locked dependencies already in Cargo's cache. The laptop setup uses
+Rust 1.96.0 and Windows x64 MSVC. Use the default native debug layout with
+ordinary directories and a writable temporary directory outside the checkout.
+No prebuilt Hum, Node, setup script or network access is needed. Leave
+`HUM_EVIDENCE_RECEIPT` unset and pass no arguments.
+
+The script builds its own checkout with `cargo build --offline --locked`
+and selects the root package's `hum` binary from Cargo's completed JSON
+output. Only Cargo build products under `target/local-feedback/` persist.
+Each invocation accepts a Cargo-confirmed up-to-date build and reruns both
+default `hum check` probes. The first checks the exact H0646 rejection of
+Text addition, including the diagnostic, location and help. The second checks
+the known integer example. The script removes its temporary fixture copies.
+Finally it runs the Session AQ and F4 commands above, including their normal
+handling of local edits and F4's scan of untracked Rust sources.
+
+Example output with illustrative per-row times on Windows
+
+```text
+[58.220 s] Build | PASS | Cargo confirmed <checkout>\target\local-feedback\debug\hum.exe
+[0.072 s] H0646 | PASS | original.hum — one H0646 at 5:12 with integer help
+[0.061 s] Integer | PASS | add.hum — clean integer addition
+[0.823 s] AQ | PASS | Session AQ main source audit passed (source-only)
+[5.109 s] F4 | PASS | F4 Core source audit passed (source-only)
+Summary | Build=PASS, H0646=PASS, Integer=PASS, AQ=PASS, F4=PASS | Advisory only. No CI, Full or merge credit.
+```
+
+- Exit `0` requires all five rows to pass.
+- Exit `1` means a build error, an unexpected compiler result or a source
+  assertion failed. A failed build leaves both probes `NOT RUN`. A failed
+  probe does not suppress the other probe.
+- Exit `2` takes precedence for `UNAVAILABLE` evidence, including missing
+  tools, missing cached dependencies, a changed integer fixture, a child
+  timeout or incomplete output. `NOT RUN` identifies work that depended on
+  a missing prerequisite. Refused admission leaves all five rows unrun.
+  Both source commands run independently of build and probe results once
+  admitted.
+
+The five-minute target measures launch to the first correct actionable
+failure or the final passing row on each sample. A child timeout cannot
+satisfy it. This advisory covers two CLI cases and two structural audits.
+It certifies no runtime behavior, test suite, platform, capture harness,
+Compiler or Full profile. All pre-push checks and merge requirements remain.
+
 ### Pre-push gates (BDFL ruling, 2026-09-25)
 
 The local pre-push gates are:
