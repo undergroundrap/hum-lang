@@ -25,6 +25,26 @@ function Assert-HumSessionAqMainSource {
   if (-not $ApMainProductionSource.Contains('profile_check::diagnostic_transport_from_source') -or -not $ApMainProductionSource.Contains('graph::validate_diagnostic_occurrence_projection') -or -not $ApMainProductionSource.Contains('runtime_diagnostic_occurrences')) { throw 'Session AQ main must retain graph validation and add only the canonical runtime occurrence transport over load_program authority' }
 }
 
+function Select-FirstApplicationSource {
+  param([object[]] $Applications, [string] $Label)
+
+  $Candidates = @($Applications)
+  if ($Candidates.Count -eq 0) {
+    throw "$Label did not resolve an application"
+  }
+  $Sources = @($Candidates[0].Source)
+  if ($Sources.Count -ne 1) {
+    throw "$Label first application source was not scalar"
+  }
+  $Source = [string] $Sources[0]
+  if ([string]::IsNullOrEmpty($Source) -or
+      -not [System.IO.Path]::IsPathRooted($Source) -or
+      [regex]::IsMatch($Source, '[\x00-\x1f\x7f]')) {
+    throw "$Label first application source was not one absolute path"
+  }
+  return $Source
+}
+
 function Get-HumRepoRustSources {
   # Every .rs file compiled anywhere in the repository: the hum binary (src/),
   # the workspace crates (crates/), and the experiments (experiments/) that CI
@@ -832,26 +852,6 @@ function ConvertTo-UbuntuPwshResolutionEncodedCommand {
     throw 'Ubuntu pwsh resolution encoded command failed canonical round trip'
   }
   $Encoded
-}
-
-function Select-FirstApplicationSource {
-  param([object[]] $Applications, [string] $Label)
-
-  $Candidates = @($Applications)
-  if ($Candidates.Count -eq 0) {
-    throw "$Label did not resolve an application"
-  }
-  $Sources = @($Candidates[0].Source)
-  if ($Sources.Count -ne 1) {
-    throw "$Label first application source was not scalar"
-  }
-  $Source = [string] $Sources[0]
-  if ([string]::IsNullOrEmpty($Source) -or
-      -not [System.IO.Path]::IsPathRooted($Source) -or
-      [regex]::IsMatch($Source, '[\x00-\x1f\x7f]')) {
-    throw "$Label first application source was not one absolute path"
-  }
-  return $Source
 }
 
 function ConvertTo-UbuntuPwshSafePathBase64 {
