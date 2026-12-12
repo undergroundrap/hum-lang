@@ -2,7 +2,7 @@
 
 Date: 2026-12-11
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #129.
 Owner: BDFL (Ocean).
 
 ## Evidence and predecessor
@@ -92,8 +92,42 @@ Keep execution policy, test selection, validation routing, check identity and br
 
 ## Current authorization gate
 
-Item A remains pending separate approval. Commit and publication require separate approval.
+Item A shipped in Hum PR #129 at reviewed head
+`e17050481b350899aa2fefeadc5c25050e376f66` on base `4839dbad8db7b531e2c9f099aa5edfec901e023e`.
+Merge commit `6649ba7afbe8cf66d15d6e3012218a9766671bf7` matches the reviewed tree
+`88e120506cd64e2951e4a6197f9dbbba8d9362c8`. The reviewed three-file diff has SHA-256
+`857074e0967a91f10e2937b3b78ec0a70194669b6ff8e9623395be9ae3ce816b`.
 
-The owner may approve this exact record-only rotation and the future Item A validation route recorded above. That rotation approval carries no Item A implementation, publication, readiness or merge authority. Retain the prior release and validation rules for all other work. The frozen invoice trial and Truth Harness remain parked.
+Automatic PR Full `48934498741/1` passed on tested integration
+`8ff270062873e0b36fe523954c017578df29b4f7` and that tree.
+Windows main (job `150504488386`), compiler corpus (job `150504488000`),
+and mutations (job `150504487946`) passed. Ubuntu main (job `150504488375`) and
+compiler corpus (job `150504487979`) passed. GitHub App `15368` reported passing
+`Hum required validation` (job `150512677945`) on the reviewed head.
+The required job inputs record the exact integration and tree.
 
+The Windows Full main job emitted all three lines in its `Run Hum preflight` step.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The raw preflight step log has SHA-256
+`2871eaa8434def826aadf168b0691aa6a15cfc6a664659e10d65885c50e4118a`. The saved timestamped lines have SHA-256
+`a8c17b65fe4f8b3571c64ed504660b22ec3c117128012ee654410e045e5d136a`.
+
+Automatic post-merge Full `48937530962/1` passed on the exact merge commit on
+Windows (job `150514356795`) and Ubuntu (job `150514356620`).
+Laptop Full remained **BLOCKED** by the Windows PowerShell 5.1 `Restricted` policy under this Work Order.
+
+All 45 focused invocations matched the expected exits and output. The source-only
+route launched zero child processes during the check. Fresh-process and warm-shell
+median times to the first actionable line were 750.8 ms / 26.2 ms for the original
+#126 rejection, 707.9 ms / 32.0 ms for the repair, and 634.6 ms / 30.6 ms for the WO40 closeout.
+The exact-tree local validation receipt has SHA-256
+`edaabada743712f15c788fa729c8630d017191bd5529eca09e84e1d52c756e68`. The source-only results carry no corpus or Full credit.
+
+Item A is complete. WO41 remains active. This record authorizes no new work.
 <!-- workorder-current-authorization-gate:end -->
