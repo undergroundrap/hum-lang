@@ -1,7 +1,6 @@
 # Hum Work Order 40 — Native exact-Text row index
 
 Date: 2026-12-10
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #126.
 Owner: BDFL (Ocean).
 
