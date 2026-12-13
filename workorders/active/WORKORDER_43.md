@@ -2,7 +2,7 @@
 
 Date: 2026-12-12
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #135.
 Owner: BDFL (Ocean).
 
 ## Why start with H0646
@@ -359,9 +359,47 @@ reverified 23 timed invocations and six guard cases. Candidate results are pendi
 
 ## Current authorization gate
 
-Item A remains pending separate approval. Commit and publication require separate approval.
-Issuance alone grants no authority to implement Item A, publish it, mark it ready
-or merge it. Laptop Full remains **BLOCKED**. The advisory earns no gate credit.
+PR #135 shipped the local compiler feedback advisory through branch protection.
+The merge used the reviewed head `2bf445216b75a81296dda6482a7048495839f572` as its guard.
+The base was `27aca81042d3dd5a3102f0974bf8730666e31a07`. The two-file diff had SHA-256
+`34701afb922ee7148fe8d8076283c5cfd6b9d1e93a56c1ad374bf87a79036e37`.
+The tested integration `350f11f89023ad3a16ecc498557ed00a14b21698` and the landed merge
+`b247b53eb42827b878200d6fb64028300dcafd42` both have the reviewed tree
+`c62fc4f5770cb4b0aeb81a56603d2801a0604824`.
+
+Automatic PR Full run `49032634393/1` passed all five jobs on that integration and tree.
+Windows passed main (`150820079898`), compiler corpus (`150820079400`) and WO22/WO23
+mutations (`150820079750`). Ubuntu passed main (`150820079822`) and compiler corpus
+(`150820079569`). GitHub App `15368` reported `Hum required validation` as passed on
+the reviewed head (job `150829699557`). Its plan and all five job proofs identify the
+tested integration, tree, run and attempt. The transcript digests matched the retained artifacts.
+
+Windows Full main job `150820079898` emitted these lines in order after the command
+echo in step 12, `Run Hum preflight`.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The raw step log has SHA-256 `dee517450d681b2f18c1b4c33047b4de9bca5973c41b4cb275b3594adcaea63b`.
+The three timestamped lines have SHA-256 `108062a25f790b8930ebccedda12ccc3892da5077d5420896563da7baaaba2f0`.
+
+The newest eligible Main Full at push, readiness and merge was scheduled run
+`49009461368/1`. Windows (job `150745251162`) and Ubuntu (job `150745251175`) passed.
+The three checks found the run 3.79, 5.36 and 6.66 hours old, within the 30-hour limit.
+
+Windows (job `150872701959`) and Ubuntu (job `150872702262`) passed automatic
+post-merge Full run `49048834774/1` on the landed merge commit.
+
+The final acceptance replay met the 300-second limit in 24/24 samples. The maximum
+was 61.632 s from launch through the last passing row on the cold candidate.
+Laptop Full remained **BLOCKED** under the issued WO43 Item A exception because
+Windows PowerShell 5.1 remained `Restricted`. Local Full was never attempted on
+the candidate. The exception ended with Item A. The advisory earns no gate credit.
+
+Item A is complete. WO43 remains active. This record authorizes no new work.
 Keep Truth Harness and the blind invoice trial parked.
 
 <!-- workorder-current-authorization-gate:end -->
