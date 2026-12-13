@@ -1,7 +1,6 @@
 # Hum Work Order 43 — Local compiler feedback
 
 Date: 2026-12-12
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #135.
 Owner: BDFL (Ocean).
 
