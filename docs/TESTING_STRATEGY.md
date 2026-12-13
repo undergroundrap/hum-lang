@@ -157,6 +157,97 @@ satisfy it. This advisory covers two CLI cases and two structural audits.
 It certifies no runtime behavior, test suite, platform, capture harness,
 Compiler or Full profile. All pre-push checks and merge requirements remain.
 
+### Optional single-file semantic merge review
+
+Use this local advisory to ask whether a particular task invocation fails
+after a clean merge. It runs the full probe matrix every time. It earns no
+CI or merge credit and makes no claim about a project or untested inputs.
+
+From the trusted checkout root on 64-bit Windows, use a verified PowerShell
+7.5+ application, Git for Windows with `merge-tree --write-tree --merge-base`,
+and an independently verified Hum build. Set `$Pwsh7`, `$Git` and `$Hum`
+to absolute application paths. Use the native `git.exe` and `hum.exe`.
+Set `$Plan` to the reviewed JSON file, `$History` to the offline bare Git
+directory and `$Scratch` to an existing private output directory outside
+the checkout and history. Use ordinary absolute paths on fixed local
+disks, without links. Obtain `$PlanHash` and `$HumHash` as independently
+verified lowercase SHA-256 digests.
+
+```powershell
+& $Pwsh7 -NoProfile -NonInteractive -File ./tools/review_semantic_merge.ps1 -Manifest $Plan -ManifestSha256 $PlanHash -Repository $History -ScratchRoot $Scratch -Git $Git -Hum $Hum -HumSha256 $HumHash
+```
+
+Approve the exact, stable fixture histories, binaries, benign tasks, data
+and destinations beforehand. A hash identifies bytes only. Never run
+untrusted PR code. This tool provides no hostile-code sandbox. Keep all
+fixture material in scratch. The reviewer reads only ordinary objects
+into a private Git directory, ignores packet configuration and refs,
+requires one exact common base and a clean, pinned merge, and materializes
+only the named sources in four fresh directories. Use small offline fixtures
+with ordinary, non-executable files. Unrelated documents can remain in the
+trees. Give each selected file a standalone module without apps. An app
+could shadow a top-level task during explicit entry lookup. No imports or
+cross-file paths are inferred.
+
+This example shows one conditional probe. Substitute the approved packet's
+actual pins and probe data before reviewing and hashing the manifest.
+
+```json
+{
+  "schema": "hum.review/1",
+  "buildSha256": "31e85e6975839c2375be3ed6cdc7cef04f54a2b65cb6effa8af41ec0c8e9e1de",
+  "base": {"commit":"fa54bc2cd4b13474196ab1c402e92fec23afb4ff","tree":"0f6ab82180e3d59f963855c02cb45847f8290331"},
+  "left": {"commit":"641d72d424efb430462e89c281ac1e19c1cd0596","tree":"59ba412780d2b78221c4ee444e1b7db731a8df32"},
+  "right": {"commit":"fe3eb9c5025179422161aace2dadf1e77e21b823","tree":"2bf2c0b6f86077cf17fc814a1d86967c6e806391"},
+  "mergeTree": "17eecb662344057b9c4feafc73a1c834cfd3f507",
+  "probes": [
+    {"name":"sample-small","file":"examples/core/scratch_pack_quotes.hum","task":"sample_quote","args":[{"type":"Bool","value":false}]}
+  ]
+}
+```
+
+Use strict UTF-8 JSON with exactly these fields, canonical strings and
+numbers, unique keys, names and invocations. Use full lowercase Git SHA-1
+IDs and relative slash-separated `.hum` paths. The limits are 128 KiB for
+the manifest, 1 to 128 probes, 24 ordered arguments each and 2 MiB per
+source. Use JSON booleans for Bool, safe integers for Int and nonnegative
+safe integers for UInt. Text accepts empty strings, spaces and apostrophes
+up to 512 UTF-16 units. Leading hyphens and control characters are refused.
+The manifest cannot supply commands, executables, environments or grants.
+
+On base, left, right and merge the reviewer runs graph, resolve, check,
+type-env, type-check, core-preview, core-lower, core-verify, full-type-check,
+effect-check, ownership-check, resource-check, profile-check, ir-readiness
+and test-skeletons for each file. It then invokes every named entry with
+its exact arguments, including after another task refuses. Children run
+one at a time without a shell, with closed stdin and a clean environment.
+A Windows job contains each child from launch. Limits are 180 seconds per
+child, 900 seconds overall, 32 MiB per stream, 256 MiB total captured output
+and 10 seconds for owned cleanup. An incomplete capture blocks attribution.
+
+- `OBSERVED` records actual exits, output and diagnostics. A missing entry
+  is `NOT RUN` even if Hum reported a trap.
+- `PATH` identifies direct H0702 refusals or infers a unique resolved chain
+  of return calls, optionally selected by one immutable Bool parameter.
+  The supported provider is a leaf. A further call could re-enter it and
+  reject the same predicate on different arguments, so the path then stays
+  unknown. Locations come from that revision. Inference supplies no runtime
+  trace. An ambiguous path stays `UNKNOWN` independently of attribution.
+- `ATTRIBUTION` compares the identical invocation on both parents and the
+  merge. A new supported refusal requires two passes and a merged failure.
+  The same provider signature and needs predicate can identify an existing
+  failure across shifted lines. Missing or mismatched evidence gives
+  `UNKNOWN`. A passing invocation gives no assurance of merge safety.
+
+Exit 2 means invalid input or unknown attribution, taking priority over
+exit 1 for a new failure. Exit 0 may include existing failures. Inspect
+`report.json`, stage receipts, retained files and raw streams under the
+printed `OUTPUT` path. Before using a printed `REPLAY` command, verify the
+executable and source hashes again and use a trusted PowerShell 7 session
+with native argument passing and `.EXE` in `PATHEXT`. The command runs that one entry from its
+retained directory. Keep the whole directory for review or remove only
+that invocation's output directory after confirming cleanup.
+
 ### Pre-push gates (BDFL ruling, 2026-09-25)
 
 The local pre-push gates are:
