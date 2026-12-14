@@ -2,7 +2,7 @@
 
 Date: 2026-12-12
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #138.
 Owner: BDFL (Ocean).
 
 ## Starting point and decision
@@ -388,9 +388,48 @@ requires its own authority.
 
 ## Current authorization gate
 
-Item A remains pending separate approval. This record authorizes no
-implementation, commit, push, publication, readiness or merge.
-Laptop Full remains **BLOCKED**. The advisory earns no gate credit.
+PR #138 delivered the optional single-file semantic merge reviewer through
+branch protection. The merge used the reviewed head
+`cf1e28f003f3be19e15780c452c3670b813a3bce` as its guard. The base was
+`2e26f0a5c1ab0c1250d1cafec6a989fd29943a91`. The two-file diff had SHA-256
+`1455461c5df4574dc57c459f60956d800fc37179f3cabd5cc01f2eea653c3164`.
+The tested integration `421bf6aa36721fc17f437fff643c44245c9ea31c` and
+landed merge `f74e8bd944a78c982e55928c80959694b0bcc148` both have the
+reviewed tree `4508516a23670d20821a2de7862116a7d9becf56`.
+
+Automatic PR Full run `49153243647/1` passed all five jobs on that integration
+and tree. Windows passed main (`151204809978`), compiler corpus (`151204809663`)
+and WO22/WO23 mutations (`151204809567`). Ubuntu passed main (`151204809905`)
+and compiler corpus (`151204809577`). GitHub App `15368` reported
+`Hum required validation` passed on the reviewed head (job `151215740263`).
+Its plan and the five job proofs matched the integration, tree, run and attempt.
+All five transcript digests matched the retained artifacts.
+
+Windows Full main job `151204809978` emitted these lines in order after the
+command echo in step 12, `Run Hum preflight`.
+
+```text
+phase_progress: wo25-unit-c-equivalence-powershell completed
+test cli::public_focused_evidence_resolves_authenticated_pwsh7 ... ok
+Windows Full part completed: main
+```
+
+The raw step log had SHA-256 `319b1e0a1301fb0a170615d65a44c3a49971cabf66644f24f780b3bb0aa7c54a`.
+The three timestamped lines had SHA-256 `ea0e2a0a9b977ab17832c132b44d55339ee5e36e79421c4b21e47fb79f576b70`.
+
+Scheduled run `49143207468/1` was the newest eligible Main Full before push,
+readiness and merge. Windows (`151172764866`) and Ubuntu (`151172764842`)
+passed. The run was 1.56, 2.70 and 3.02 hours old at those checks, respectively.
+
+Windows (job `151234466693`) and Ubuntu (job `151234466457`) passed automatic
+post-merge Full run `49162511377/1` on the landed merge commit.
+
+Laptop Full remained **BLOCKED** under the WO44 Item A exception because
+Windows PowerShell 5.1 remained `Restricted`. Local Full was never attempted
+on the implementation candidate. The exception ended with Item A.
+The advisory earned no gate credit.
+
+Item A is complete. WO44 remains active. This record authorizes no new work.
 Keep the print-edition fixture in scratch for future comparison.
 
 <!-- workorder-current-authorization-gate:end -->
