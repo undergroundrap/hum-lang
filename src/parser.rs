@@ -348,8 +348,46 @@ struct CanonicalStatementSealFact {
     value: CanonicalStatementSealValue,
 }
 
+// Shared by statements from one immutable parser input. Offsets only locate
+// bytes. Each spelling is still checked against the projected statement's revision.
+#[derive(Debug, PartialEq, Eq)]
+struct StatementLines {
+    revision: Arc<[u8]>,
+    starts: Vec<usize>,
+}
+
+impl StatementLines {
+    fn new(revision: &CanonicalSourceRevision) -> Self {
+        let mut starts = vec![0];
+        for (i, byte) in revision.0.iter().enumerate() {
+            if *byte == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self {
+            revision: Arc::clone(&revision.0),
+            starts,
+        }
+    }
+
+    fn line<'a>(&self, revision: &'a Arc<[u8]>, number: usize) -> Option<&'a [u8]> {
+        let index = number.checked_sub(1)?;
+        if !Arc::ptr_eq(revision, &self.revision) {
+            // A substituted statement cannot borrow another revision's offsets.
+            return revision.split(|byte| *byte == b'\n').nth(index);
+        }
+        let start = *self.starts.get(index)?;
+        let end = self
+            .starts
+            .get(number)
+            .map_or(revision.len(), |next| next - 1);
+        revision.get(start..end)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CanonicalStatementSeal {
+    lines: Arc<StatementLines>,
     projection: Vec<CanonicalStatementSealFact>,
     authority: Vec<CanonicalStatementSealFact>,
     schema_authority: CanonicalStatementSchemaAuthority,
@@ -476,6 +514,7 @@ fn build_statement_seal(
     projection: &[CanonicalStatementEventFact],
     authority: &[CanonicalStatementEventFact],
     owner: &CanonicalSourceOwnerSeal,
+    lines: &Arc<StatementLines>,
     projected_block: Option<&CanonicalStatementBlockIdentity>,
     authority_block: Option<&CanonicalStatementBlockIdentity>,
 ) -> CanonicalStatementSeal {
@@ -553,6 +592,7 @@ fn build_statement_seal(
         },
     };
     CanonicalStatementSeal {
+        lines: Arc::clone(lines),
         projection,
         schema_authority: CanonicalStatementSchemaAuthority {
             kind,
@@ -884,11 +924,7 @@ fn source_revision_contains_spelling(
     let Some(revision) = revision else {
         return false;
     };
-    let Some(line) = revision
-        .as_ref()
-        .split(|byte| *byte == b'\n')
-        .nth(range.start.line - 1)
-    else {
+    let Some(line) = seal.lines.line(revision, range.start.line) else {
         return false;
     };
     let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -2344,6 +2380,7 @@ struct Parser {
     path: String,
     semantic_file_index: usize,
     source_revision: CanonicalSourceRevision,
+    statement_lines: Arc<StatementLines>,
     source_blob: CanonicalSourceBlob,
     semantic_file: CanonicalSemanticFile,
     current_item_owner: Option<CanonicalItemOwner>,
@@ -2417,6 +2454,7 @@ fn parse_source_impl(
         canonical_core_issuance: CanonicalCoreParserIssuance::new(),
         path: path.clone(),
         semantic_file_index,
+        statement_lines: Arc::new(StatementLines::new(&source_revision)),
         source_revision,
         source_blob,
         semantic_file,
@@ -3145,6 +3183,7 @@ impl Parser {
                     &statement.canonical_statement_projection,
                     &authority_events,
                     owner,
+                    &self.statement_lines,
                     projected_block.as_ref(),
                     authority_block.as_ref(),
                 );
@@ -3221,7 +3260,14 @@ impl Parser {
                     &expression,
                     &assignment,
                 );
-                let seal = build_statement_seal(&projection, &authority, owner, None, None);
+                let seal = build_statement_seal(
+                    &projection,
+                    &authority,
+                    owner,
+                    &self.statement_lines,
+                    None,
+                    None,
+                );
                 validate_statement_seal(&seal)
                     .expect("parser contract relationship must match retained authority");
                 self.statement_seals.push(seal);
@@ -15381,6 +15427,23 @@ task after() -> UInt {
         assert_eq!(h0011[0].code.as_str(), "H0011");
     }
 
+    #[test]
+    fn statement_lines_match_split_on_original_and_substituted_revisions() {
+        let original = CanonicalSourceRevision("α\r\n\nreturn 7\n".as_bytes().into());
+        let lines = super::StatementLines::new(&original);
+        let foreign = CanonicalSourceRevision("a longer line\nβ".as_bytes().into());
+        let empty = CanonicalSourceRevision("".as_bytes().into());
+        for revision in [&original, &foreign, &empty] {
+            for index in 0..6 {
+                assert_eq!(
+                    lines.line(&revision.0, index + 1),
+                    revision.0.split(|byte| *byte == b'\n').nth(index)
+                );
+            }
+            assert_eq!(lines.line(&revision.0, 0), None);
+        }
+    }
+
     /// Minimal `Parser` for driving `retain_validated_occurrence` directly.
     /// Only the fields `emit` touches need meaningful values.
     fn empty_test_parser() -> Parser {
@@ -15391,6 +15454,7 @@ task after() -> UInt {
             canonical_core_issuance: CanonicalCoreParserIssuance::new(),
             path: "corrupt-seal-test.hum".to_string(),
             semantic_file_index: 0,
+            statement_lines: std::sync::Arc::new(super::StatementLines::new(&source_revision)),
             source_revision: source_revision.clone(),
             source_blob: CanonicalSourceBlob(source_owner_identity(
                 1,
