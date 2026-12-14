@@ -1,7 +1,6 @@
 # Hum Work Order 44 — Optional single-file semantic merge review
 
 Date: 2026-12-12
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #138.
 Owner: BDFL (Ocean).
 
