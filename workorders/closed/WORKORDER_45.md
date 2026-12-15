@@ -1,7 +1,6 @@
 # Hum Work Order 45 — Index statement source lines once
 
 Date: 2026-12-14
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #141.
 Owner: BDFL (Ocean).
 
