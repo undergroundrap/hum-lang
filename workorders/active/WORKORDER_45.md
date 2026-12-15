@@ -2,7 +2,7 @@
 
 Date: 2026-12-14
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate approval.
+Status: ACTIVE — Item A completed in PR #141.
 Owner: BDFL (Ocean).
 
 ## Starting point
@@ -240,9 +240,29 @@ Follow `AGENTS.md` lines 194–220 and 223–285, the accepted-base
 
 ## Current authorization gate
 
-Item A remains pending separate owner approval. Keep the Node adapter.
-Laptop Full remains **BLOCKED**. No exception applies. This record
-authorizes no implementation, further profiling, commit, publication,
-CI action, policy change or merge.
+PR #141 landed the statement line index through branch protection. The
+merge used base `45a13bb192005a93af015a878b8a0eab7b5a8778` and the exact
+reviewed head `cf5800b59a59606143ffbf1c9db4c796a1055863` as its guard.
+The tested integration `e9e97a33b70f5da7700ce548e2282a899fc93b40` and
+landed merge `9c860d1f1484704f438a189d939fe0e22b625778` share those parents
+and tree `7cdab4b70fc29429c85a9a6048a6ae47158d2519`. Only `src/parser.rs`
+changed. The Node adapter was retained.
+
+Automatic PR run `49394944069/1` passed Compiler validation on Windows
+(job `152029057274`) and Ubuntu (job `152029057342`). GitHub App `15368`
+reported `Hum required validation` passed in job `152051333940` for the
+reviewed head, tested integration and tree.
+
+Automatic post-merge run `49440177237/1` passed Compiler validation on
+the landed SHA on Windows (job `152187316511`) and Ubuntu (job
+`152187315992`). In both jobs, step 8 emitted the Compiler success footer
+after the hygiene group passed. Step 28 confirmed the selected work.
+Earlier copies printed by the policy tests were excluded. Ubuntu step 15
+also passed all 14,226 exhaustive canonical-seal pairs.
+
+These runs earned Compiler credit only. Laptop Full remained **BLOCKED**
+and was unattempted on this candidate. No exception applies.
+
+Item A is complete. WO45 remains active. This record authorizes no new work.
 
 <!-- workorder-current-authorization-gate:end -->
