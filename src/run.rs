@@ -1109,6 +1109,7 @@ fn run_program_with_admission(
         };
     let interpreter = Interpreter {
         program,
+        explicit_calls: entry.map(|_| ExplicitTaskCalls::new(program)),
         callable_analysis,
         predicate_analysis,
         diagnostics: RefCell::new(Vec::new()),
@@ -2048,6 +2049,7 @@ struct Interpreter<'program, 'output> {
     index_execution: std::cell::Cell<bool>,
     index_text_origin: std::cell::Cell<Option<(usize, usize)>>,
     program: &'program Program,
+    explicit_calls: Option<ExplicitTaskCalls<'program>>,
     callable_analysis: Arc<CallableAnalysis>,
     predicate_analysis: Arc<predicate::PredicateAnalysis>,
     diagnostics: RefCell<Vec<Diagnostic>>,
@@ -2121,6 +2123,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             &self.callable_analysis,
             task,
             *self.active_app.borrow(),
+            self.explicit_calls.as_ref(),
         );
         if self.emit_exact_occurrences(self.reachable_type_occurrences(&reachable_tasks))? {
             return Err(DIAGNOSTIC_PREFLIGHT_REJECTED.to_string());
@@ -2272,8 +2275,21 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         }
     }
 
-    fn find_task(&self, name: &str) -> Option<&'program Task> {
-        find_task_by_name(self.program, *self.active_app.borrow(), name)
+    fn call_target(&self, span: &Span, name: &str) -> Option<&'program Task> {
+        let Some(calls) = &self.explicit_calls else {
+            return find_task_by_name(self.program, *self.active_app.borrow(), name);
+        };
+        let stack = self.active_task_definition_ids.borrow();
+        let mut targets = calls
+            .at(stack.last()?, span.line)
+            .iter()
+            .filter(|call| call.spelling == name)
+            .map(|call| call.target);
+        let target = targets.next()?;
+        // Repeated calls in one expression must agree on the live declaration.
+        targets
+            .all(|other| std::ptr::eq(other, target))
+            .then_some(target)
     }
 
     fn parse_args(
@@ -2312,11 +2328,12 @@ impl<'program, 'output> Interpreter<'program, 'output> {
 
     fn execute_task(&self, task: &Task, args: Vec<Value>) -> Result<TaskResult, String> {
         self.active_task_route.borrow_mut().push(task.name.clone());
-        let definition_id = self
-            .callable_analysis
-            .definition_id_for_task(task)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("runtime-task:{}:{}", task.name, task.span.line));
+        let definition_id = match &self.explicit_calls {
+            Some(calls) => calls.definition_id(task),
+            None => self.callable_analysis.definition_id_for_task(task),
+        }
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("runtime-task:{}:{}", task.name, task.span.line));
         self.active_task_definition_ids
             .borrow_mut()
             .push(definition_id);
@@ -3403,7 +3420,7 @@ impl<'program, 'output> Interpreter<'program, 'output> {
             if crate::resolve::contract_only_builtin_names().contains(&callee) {
                 return Err(format!("{callee} is contract-only Predicate v2 vocabulary"));
             }
-            let Some(task) = self.find_task(callee) else {
+            let Some(task) = self.call_target(span, callee) else {
                 return Err(format!("task `{callee}` was not found"));
             };
             let raw_args = crate::typed_failure::split_call_arguments(args);
@@ -5925,11 +5942,101 @@ fn find_task_by_name<'program>(
         .find_map(|file| find_task_in_items(&file.items, name))
 }
 
+// Direct probes have no active app. Bind ordinary calls to live tasks from
+// the resolver's callee references before collecting or executing them.
+// The spelling identifies a use in the caller's line, never a declaration.
+struct ExplicitTaskCall<'program> {
+    spelling: String,
+    target: &'program Task,
+}
+
+#[derive(Default)]
+pub(crate) struct ExplicitTaskCalls<'program> {
+    task_ids: BTreeMap<usize, String>,
+    by_owner: BTreeMap<String, BTreeMap<usize, Vec<ExplicitTaskCall<'program>>>>,
+}
+
+impl<'program> ExplicitTaskCalls<'program> {
+    pub(crate) fn new(program: &'program Program) -> Self {
+        let resolution = crate::resolve::resolve_callable_summaries(program);
+        let owners = resolution
+            .definitions
+            .iter()
+            .filter(|d| d.definition_kind == "task")
+            .map(|d| (d.semantic_identity.as_str(), d.id.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        let callers = resolution
+            .scopes
+            .iter()
+            .filter_map(|scope| {
+                let owner = owners.get(scope.owner_semantic_identity.as_str())?;
+                Some((scope.id.as_str(), *owner))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut tasks = Vec::new();
+        for file in &program.files {
+            collect_tasks(&file.items, &mut tasks);
+        }
+        // Ordinary tasks remain valid even when an unnamed parameter keeps
+        // them out of the callable-value analysis. Bind both ends directly
+        // from this immutable program's resolver snapshot.
+        let definitions = tasks
+            .into_iter()
+            .map(|task| (resolution.task_definition_id(task), task))
+            .collect::<BTreeMap<_, _>>();
+        let mut calls = Self::default();
+        for reference in resolution.references {
+            if reference.reference_kind != "callee_ref" {
+                continue;
+            }
+            let Some(&owner) = callers.get(reference.scope_id.as_str()) else {
+                continue;
+            };
+            let Some(&target) = reference
+                .resolved_definition_id
+                .as_deref()
+                .and_then(|id| definitions.get(id))
+            else {
+                continue;
+            };
+            calls
+                .by_owner
+                .entry(owner.to_owned())
+                .or_default()
+                .entry(reference.source_span.line)
+                .or_default()
+                .push(ExplicitTaskCall {
+                    spelling: reference.name,
+                    target,
+                });
+        }
+        calls.task_ids = definitions
+            .into_iter()
+            .map(|(id, task)| (std::ptr::from_ref(task) as usize, id))
+            .collect();
+        calls
+    }
+
+    fn definition_id(&self, task: &Task) -> Option<&str> {
+        self.task_ids
+            .get(&(std::ptr::from_ref(task) as usize))
+            .map(String::as_str)
+    }
+
+    fn at(&self, owner: &str, line: usize) -> &[ExplicitTaskCall<'program>] {
+        self.by_owner
+            .get(owner)
+            .and_then(|calls| calls.get(&line))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 pub(crate) fn reachable_type_tasks<'program>(
     program: &'program Program,
     callable_analysis: &CallableAnalysis,
     entry: &'program Task,
     app: Option<&'program App>,
+    explicit_calls: Option<&ExplicitTaskCalls<'program>>,
 ) -> Vec<&'program Task> {
     let mut pending = vec![entry];
     let mut visited = BTreeSet::new();
@@ -5988,6 +6095,17 @@ pub(crate) fn reachable_type_tasks<'program>(
             if resolver_owned_callable_occurrence {
                 continue;
             }
+            if let Some(calls) = explicit_calls {
+                if let Some(owner) = calls.definition_id(task) {
+                    pending.extend(
+                        calls
+                            .at(owner, statement.span.line)
+                            .iter()
+                            .map(|call| call.target),
+                    );
+                }
+                continue;
+            }
             let Some(expression) = typed_failure::statement_expression(statement) else {
                 continue;
             };
@@ -6008,7 +6126,7 @@ pub(crate) fn default_entry_missing_failure_declaration_occurrences(
         return Vec::new();
     };
     let callable_analysis = callable::analyze_program(program);
-    let reachable = reachable_type_tasks(program, &callable_analysis, entry.task, entry.app);
+    let reachable = reachable_type_tasks(program, &callable_analysis, entry.task, entry.app, None);
     let mut occurrences = reachable_typed_failure_occurrences(program, &reachable);
     occurrences.retain(|occurrence| {
         occurrence.code == DiagnosticCode::MISSING_FAILURE_DECLARATION
@@ -6935,7 +7053,8 @@ app lexical_callable_probe {
             assert_eq!(root.task.name, "start");
             assert!(root.app.is_some());
             let analysis = crate::callable::analyze_program(&program);
-            let reachable = super::reachable_type_tasks(&program, &analysis, root.task, root.app);
+            let reachable =
+                super::reachable_type_tasks(&program, &analysis, root.task, root.app, None);
             let ids = reachable
                 .iter()
                 .map(|task| analysis.definition_id_for_task(task).unwrap())
@@ -7601,6 +7720,7 @@ task probe(change slot: Int, stale: Int, point: Point, exit_kind: Int) -> Result
         .map_err(|error| format!("diagnostic invariant failure: {error:?}"))?;
         Ok(super::Interpreter {
             program,
+            explicit_calls: None,
             list_replace: Vec::new(),
             list_replace_ownership: Default::default(),
             index_admission: Default::default(),
