@@ -5193,6 +5193,153 @@ mod tests {
     }
 
     #[test]
+    fn explicit_entry_runs_the_resolved_helper() {
+        use crate::run::{RunOutcome, run_cli_program_with_adapters};
+
+        let outer = "task price -> Int {\n  does:\n    return 42\n}\n";
+        let app = r#"app board {
+  starts with:
+    start
+  task start -> Unit {
+    does:
+      let observed = quote()
+      return
+  }
+  task price -> Int {
+    does:
+      return 27
+  }
+  task quote -> Int {
+    does:
+      return price()
+  }
+}
+"#;
+        let source = format!("{outer}\n{app}");
+        // The middle task is both a target and a caller. Its unnamed
+        // parameter has no resolver definition of its own.
+        let through_unused = source.replace(
+            "  task quote -> Int {",
+            "  task quote -> Int {\n    does:\n      return via(2)\n  }\n  task via(_: Int) -> Int {",
+        );
+        for (text, expected) in [
+            (source.clone(), "27"),
+            (through_unused, "27"),
+            (format!("{app}\n{outer}"), "27"),
+            (
+                source.replace("return price()", "# shifted\n      return price()"),
+                "27",
+            ),
+            (source.replacen("task price", "task outside_price", 1), "27"),
+            // The call token and its resolved declaration can differ in spelling.
+            (source.replace("  task price ->", "  task price_ ->"), "27"),
+            (source.replace("return price()", "return price_()"), "27"),
+            (
+                source
+                    .replace("  task price ->", "  task price_ ->")
+                    .replace("return price()", "return price() + price_()"),
+                "54",
+            ),
+            (
+                source.replace("return price()", "return price() + price()"),
+                "54",
+            ),
+        ] {
+            let fixture = TempHumInput::new("explicit-helper", &text);
+            let loaded = load_program(std::slice::from_ref(&fixture.path)).unwrap();
+            let execution = execute_run_command(
+                loaded,
+                false,
+                Some("quote"),
+                &[],
+                &crate::operator_grant::OperatorGrantPolicy::default(),
+                |program, _, occurrences, entry, args, grants, _, _, facts| {
+                    run_cli_program_with_adapters(
+                        program,
+                        occurrences,
+                        entry,
+                        args,
+                        grants,
+                        &mut PostAqCountingOutput::default(),
+                        &mut PostAqCountingReplay::default(),
+                        false,
+                        facts,
+                    )
+                },
+            )
+            .unwrap();
+            let RunCommandDisposition::Executed(report) = execution.disposition else {
+                panic!("pure explicit entry must run");
+            };
+            assert_eq!(report.outcome, RunOutcome::Success(expected.to_string()));
+            assert!(report.diagnostics.is_empty());
+            assert!(report.authority_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_entry_reaches_the_resolved_helper() {
+        // Equal return values cannot tell the two declarations apart.
+        let fixture = TempHumInput::new(
+            "reachable-helper",
+            r#"task price -> Int {
+  does:
+    return 27
+}
+app board {
+  starts with:
+    start
+  task start -> Unit {
+    does:
+      return
+  }
+  task price -> Int {
+    does:
+      return 27
+  }
+  task quote -> Int {
+    does:
+      return price()
+  }
+}
+"#,
+        );
+        let loaded = load_program(std::slice::from_ref(&fixture.path)).unwrap();
+        let program = &loaded.program;
+        let selected = crate::run::select_entry(program, Some("quote")).unwrap();
+        let resolution = crate::resolve::CapabilityTaskGraphResolution::new(program);
+        let [edge] = resolution.call_occurrences.as_slice() else {
+            panic!("expected one ordinary call");
+        };
+        assert_eq!(
+            edge.owner_definition_id,
+            resolution.task_definition_identity(selected.task)
+        );
+        let analysis = crate::callable::analyze_program(program);
+        let calls = crate::run::ExplicitTaskCalls::new(program);
+        let reachable = crate::run::reachable_type_tasks(
+            program,
+            &analysis,
+            selected.task,
+            selected.app,
+            Some(&calls),
+        );
+        assert_eq!(reachable.len(), 2);
+        assert!(std::ptr::eq(reachable[0], selected.task));
+        let crate::ast::Item::App(board) = &program.files[0].items[1] else {
+            panic!("expected the app after the outer task");
+        };
+        let crate::ast::Item::Task(local) = &board.items[1] else {
+            panic!("expected the app-local helper");
+        };
+        assert!(std::ptr::eq(reachable[1], local));
+        assert_eq!(
+            resolution.task_definition_identity(reachable[1]),
+            edge.target_definition_id
+        );
+    }
+
+    #[test]
     fn post_aq_real_command_app_reanalysis_composes_exactly() {
         let invalid_path = PathBuf::from("fixtures/app_entry/session_x_missing_start_fail.hum");
         let loaded = load_program(std::slice::from_ref(&invalid_path))
