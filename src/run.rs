@@ -2110,7 +2110,16 @@ impl<'program, 'output> Interpreter<'program, 'output> {
         )? {
             return Err(DIAGNOSTIC_PREFLIGHT_REJECTED.to_string());
         }
-        if self.emit_exact_occurrences(
+        if let Some(name) = entry {
+            // Explicit admission covers the selected call closure. The CLI
+            // already rejects impure entries, but direct runners must too.
+            // Whole-app occurrences are not part of this probe's authority.
+            let diagnostics = capability_root::entry_diagnostics(self.program, name);
+            if !diagnostics.is_empty() {
+                self.diagnostics.borrow_mut().extend(diagnostics);
+                return Err(DIAGNOSTIC_PREFLIGHT_REJECTED.to_string());
+            }
+        } else if self.emit_exact_occurrences(
             capability_root::diagnostic_occurrence_set(self.program)
                 .occurrences()
                 .cloned()

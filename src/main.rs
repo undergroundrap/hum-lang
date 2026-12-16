@@ -5340,6 +5340,126 @@ app board {
     }
 
     #[test]
+    fn explicit_entry_scopes_capabilities_but_keeps_global_path_checks() {
+        use crate::run::{RunOutcome, run_cli_program_with_adapters};
+
+        let source = r#"app dispatch_board {
+  starts with:
+    preview_slot
+
+  task sample_slot -> Unit {
+    uses:
+      clock.replay
+    does:
+      return
+  }
+
+  task preview_slot -> Unit {
+    does:
+      return sample_slot()
+  }
+
+  task parcel_fee(pieces: Int) -> Int {
+    does:
+      return pieces + 4
+  }
+}
+"#;
+        let fixture = TempHumInput::new("sibling-capability", source);
+        let invalid = TempHumInput::new(
+            "global-path",
+            &source.replace(
+                "preview_slot ->",
+                "preview_slot(left: Path, right: Path) ->",
+            ),
+        );
+        let policy = crate::operator_grant::OperatorGrantPolicy::default();
+        for (input, entry, expected) in [
+            (&fixture, None, ("H0618", 14, 14)),
+            (&fixture, Some("preview_slot"), ("H0620", 12, 3)),
+            (&fixture, Some("sample_slot"), ("H0620", 5, 3)),
+            (&invalid, Some("parcel_fee"), ("H0629", 12, 33)),
+            (&invalid, Some("preview_slot"), ("H0629", 12, 33)),
+        ] {
+            let execution = execute_run_command(
+                load_program(std::slice::from_ref(&input.path)).unwrap(),
+                false,
+                entry,
+                &[],
+                &policy,
+                |_, _, _, _, _, _, _, _, _| panic!("refusal must precede dispatch"),
+            )
+            .unwrap();
+            assert!(matches!(
+                execution.disposition,
+                RunCommandDisposition::ComposedDiagnostics { exit_code: 1, .. }
+            ));
+            let errors = execution
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == crate::diagnostic::Severity::Error)
+                .map(|d| {
+                    let span = d.span.as_ref().unwrap();
+                    (d.code.as_str(), span.line, span.column)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(errors, [expected]);
+        }
+
+        for (pieces, fee) in [("2", "6"), ("9", "13")] {
+            let mut output = PostAqCountingOutput::default();
+            let mut replay = PostAqCountingReplay::default();
+            let execution = execute_run_command(
+                load_program(std::slice::from_ref(&fixture.path)).unwrap(),
+                false,
+                Some("parcel_fee"),
+                &[OsString::from(pieces)],
+                &policy,
+                |program, _, occurrences, entry, args, grants, _, _, facts| {
+                    run_cli_program_with_adapters(
+                        program,
+                        occurrences,
+                        entry,
+                        args,
+                        grants,
+                        &mut output,
+                        &mut replay,
+                        false,
+                        facts,
+                    )
+                },
+            )
+            .unwrap();
+            let RunCommandDisposition::Executed(report) = execution.disposition else {
+                panic!("pure explicit entry must reach the interpreter");
+            };
+            assert_eq!(report.outcome, RunOutcome::Success(fee.to_string()));
+            assert!(report.diagnostics.is_empty());
+            assert!(report.authority_events.is_empty());
+            assert_eq!((output.calls, replay.calls), (0, 0));
+        }
+
+        // A direct runner call must still enforce purity without CLI admission.
+        let loaded = load_program(std::slice::from_ref(&fixture.path)).unwrap();
+        let report = run_cli_program_with_adapters(
+            &loaded.program,
+            &loaded.diagnostic_occurrences,
+            Some("preview_slot"),
+            &[],
+            &policy,
+            &mut PostAqCountingOutput::default(),
+            &mut PostAqCountingReplay::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, RunOutcome::PreflightRejected);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].code.as_str(), "H0620");
+        assert!(report.authority_events.is_empty());
+    }
+
+    #[test]
     fn post_aq_real_command_app_reanalysis_composes_exactly() {
         let invalid_path = PathBuf::from("fixtures/app_entry/session_x_missing_start_fail.hum");
         let loaded = load_program(std::slice::from_ref(&invalid_path))
