@@ -2,7 +2,7 @@
 
 Date: 2026-12-15
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate owner approval.
+Status: ACTIVE — Item A completed in PR #147.
 Owner: BDFL (Ocean).
 
 ## Starting point
@@ -228,8 +228,53 @@ separately so the mixed case cannot conceal drift in the original 147.
 
 ## Current authorization gate
 
-Item A remains pending separate owner approval. This record authorizes
-no implementation, commit, publication, CI action, policy change or merge.
-Laptop Full remains **BLOCKED** without exception or credit.
+PR #147 aligned interpreter capability preflight with admission for the
+selected explicit entry. In the denied source, `parcel_fee` now returns
+`6` for input `2` and `13` for input `9` without grants. The production
+CLI regression reproduced `MissingPriorOccurrence` on the baseline and
+passed with the fix.
+
+Independent review accepted the two-file patch. Each release matched all
+194 frozen expectations. Of the original 147 cases, 18 fee probes lost
+the trap and 129 kept identical output and exits, including all 29 effect
+reports. Whole-file check and default run retained H0618 at 14:14.
+Direct preview and helper probes retained H0620 at 12:3 and 5:3.
+
+The three global Path probes kept H0629 at 12:33 ahead of capability
+errors. All 37 PR #144 identity cases and five additional shifted cases
+were unchanged, including the H0703 refusal at 20:7 for `ensures 42`.
+In the two mixed cases, the clean sibling still returned `27` and the
+disjoint denied sibling now returned `27` instead of trapping.
+
+The protected merge used `c3d2c42eeb57652e849313c964c65f34c809531c` as
+first parent and `b4a4d1845d61e98dcdca5985eca2c51a619a4469` as the exact
+head guard and second parent. The tested integration
+`79ec0dae2f834e14452e919f60ec37a155ed20c2` and landed merge
+`44018deb90ebaaa0c172121b8930e63556e946b5` share those parents and
+tree `d528df05dce2ff2cc7aa80d2d2de00403610e53a`. Only `src/main.rs` and
+`src/run.rs` changed. The 5,902-byte diff matched the reviewed SHA-256
+`bae4950698ec5146fe0ca16016832e302744223220d8953e79f6d084557048bb`.
+
+Automatic PR run `49735048434/1` passed Compiler validation on Windows
+(job `153210145042`) and Ubuntu (job `153210145136`). GitHub App `15368`
+reported `Hum required validation` passed in job `153228456647` for the
+exact base, head, integration, tree, run and attempt. Automatic post-merge
+run `49742085519/1` passed on the landed SHA on Windows (job
+`153232906922`) and Ubuntu (job `153232906474`).
+
+All four jobs passed all nine Compiler groups and ran
+`tests::explicit_entry_scopes_capabilities_but_keeps_global_path_checks`.
+Step 8 reported success after hygiene and step 28 confirmed completion.
+Earlier policy-control output was excluded. Both Ubuntu jobs passed all
+14,226 exhaustive canonical-seal pairs in step 15.
+
+Main Full `49671823766/1` passed on both platforms within 30 hours of
+creation at merge. This is historical evidence only. Recheck the newest
+eligible Main Full before each later push, readiness change and merge.
+
+Item A earned Compiler credit only. Laptop Full remains **BLOCKED**
+without exception or credit.
+
+Item A is complete. WO47 remains active. This record authorizes no new work.
 
 <!-- workorder-current-authorization-gate:end -->
