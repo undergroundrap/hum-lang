@@ -1,7 +1,6 @@
 # Hum Work Order 46 — Keep explicit calls on the resolved task
 
 Date: 2026-12-15
-<!-- hum-active-workorder:v1 -->
 Status: ACTIVE — Item A completed in PR #144.
 Owner: BDFL (Ocean).
 
