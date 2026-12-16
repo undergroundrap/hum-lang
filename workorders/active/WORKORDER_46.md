@@ -2,7 +2,7 @@
 
 Date: 2026-12-15
 <!-- hum-active-workorder:v1 -->
-Status: ACTIVE — Item A pending separate owner approval.
+Status: ACTIVE — Item A completed in PR #144.
 Owner: BDFL (Ocean).
 
 ## Starting point
@@ -197,9 +197,39 @@ credit.
 
 ## Current authorization gate
 
-Item A remains pending separate owner approval. The sequencing ruling
-covers this rotation only. This record authorizes no implementation,
-commit, publication, CI action, policy change or merge.
-Laptop Full remains **BLOCKED**. No exception applies.
+PR #144 landed the explicit-entry task identity fix through branch
+protection. The first parent was `56fc7cb07b26760261e148e7af1976ebb3073b48`.
+The merge used the reviewed head `99674d603122ec56f01518c7db85fff524295def`
+as its guard and second parent. The tested integration
+`cb3a89a0a3b4dfedd6fd2fdf2d0cb328e93fc6ae` and landed merge
+`b0cef195a65f5f7281dc886ba09d2e0e7b529ad1` share those parents and
+tree `baa5df8dc3871bf34b2c5687fadde08e9f87fd3e`. Only `src/main.rs` and
+`src/run.rs` changed. The 15,306-byte diff matched the reviewed SHA-256
+`1de8fdea0253465f3cc8e65a6c4471c0d9280a2cf1acc99b014b9a41b51d7ca6`.
+
+Automatic PR run `49631468453/1` passed Compiler validation on Windows
+(job `152853579638`) and Ubuntu (job `152853579822`). GitHub App `15368`
+reported `Hum required validation` passed in job `152874938896` for the
+exact base, guarded head, tested integration, tree, run and attempt.
+Automatic post-merge run `49666874032/1` passed Compiler validation on
+the landed SHA on Windows (job `152980188350`) and Ubuntu (job
+`152980187918`).
+
+All four jobs passed all nine Compiler groups and ran both regressions,
+`tests::explicit_entry_runs_the_resolved_helper` and
+`tests::explicit_entry_reaches_the_resolved_helper`. Step 8 reported
+success after hygiene and step 28 confirmed the selected work. Earlier
+policy-control output was excluded. Both Ubuntu jobs passed all 14,226
+exhaustive canonical-seal pairs in step 15.
+
+Main Full `49372518213/1` passed on both platforms and was within 30 hours
+at merge. This is historical evidence only. Recheck the newest eligible
+Main Full at every later gated transition.
+
+Item A earned Compiler credit only. Laptop Full remained **BLOCKED**
+without exception or credit. The separate `MissingPriorOccurrence` control
+still failed with exit 2 on both releases and earned no passing credit.
+
+Item A is complete. WO46 remains active. This record authorizes no new work.
 
 <!-- workorder-current-authorization-gate:end -->
